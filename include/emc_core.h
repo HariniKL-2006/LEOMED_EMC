@@ -1,6 +1,6 @@
 /*
  * =====================================================================
- *  emc_core.h  -  Leo Med NPWT controller, firmware 2.3-EMC
+ *  emc_core.h  -  Leo Med NPWT controller, firmware 2.4-EMC
  * ---------------------------------------------------------------------
  *  Pure C++ building blocks used by the firmware. Nothing in this file
  *  touches the hardware or Arduino, so the SAME code is
@@ -31,6 +31,11 @@
  *   15. Debouncer (2.3) ............ input must be stable N samples to change
  *   16. battBurstsPlausible (2.3) .. battery reading rejected if the bursts
  *                                    are at the ADC rail or spread too far
+ *   17. SampleTiming (2.4) ......... sampler overruns, missed samples, repeated overruns
+ *       DeadlineMonitor (2.4) ...... task period / missed deadlines
+ *   18. LinkRecoveryPlan (2.4) ..... display link recovery steps and their limits
+ *   2.4 also: parameter validation (filter, jump, ramp), parser flush of
+ *       incomplete frames, TouchGuard retry fix, per-entry event-log check
  * =====================================================================
  */
 #pragma once
@@ -121,7 +126,15 @@ struct PressureRing {
 //   minValid : valid blocks needed (of the filled ones) for a valid reading
 //   trimPct  : percent of blocks dropped at EACH end
 // Returns false if not enough valid blocks.
+// 2.4: filter parameters must be sane; otherwise there is NO reading (the
+// firmware then pauses the pump = the safe side), never a wrong reading.
+inline bool filterParamsValid(int minValidPct, int trimPct) {
+  return minValidPct >= 1 && minValidPct <= 100 && trimPct >= 0 && trimPct < 50;
+}
+
 inline bool ringReading(const PressureRing& r, int minValidPct, int trimPct, float* outMv, int* validOut) {
+  if (validOut) *validOut = 0;
+  if (!filterParamsValid(minValidPct, trimPct) || r.filled > PR_BLOCKS) return false;
   uint16_t tmp[PR_BLOCKS];
   int n = 0;
   int filled = r.filled;
@@ -143,8 +156,12 @@ inline bool ringReading(const PressureRing& r, int minValidPct, int trimPct, flo
 struct JumpFilter {
   bool primed; float last; uint8_t held;
   void reset() { primed = false; last = 0; held = 0; }
+  // 2.4: invalid parameters (maxStep <= 0 / not a number, maxHold > 20 = 1 s)
+  // switch the filter off: the reading passes unchanged (never frozen).
+  static bool paramsValid(float maxStep, uint8_t maxHold) { return maxStep > 0.0f && maxStep == maxStep && maxHold <= 20; }
   float update(float inst, float maxStep, uint8_t maxHold, bool* wasHeld) {
     if (wasHeld) *wasHeld = false;
+    if (!paramsValid(maxStep, maxHold)) { primed = true; last = inst; held = 0; return inst; }
     if (!primed) { primed = true; last = inst; held = 0; return inst; }
     if (fabsf(inst - last) > maxStep && held < maxHold) {
       held++;
@@ -185,6 +202,8 @@ struct RiseDetector {
 // ---------------------------------------------------------------------
 inline float rampUp(float current, float target, float maxRisePerS, float dtS) {
   if (target <= current) return target;
+  // 2.4: invalid rate / time step: no rise at all (safe side: the pump does not speed up)
+  if (!(maxRisePerS > 0.0f) || !(dtS > 0.0f) || dtS > 1.0f) return current;
   float lim = current + maxRisePerS * dtS;
   return target < lim ? target : lim;
 }
@@ -226,8 +245,29 @@ class NexParser {
   static const uint8_t MAXLEN = 24;
   uint32_t badBytes;
 
-  void begin(FrameFn fn, void* ctx) { fn_ = fn; ctx_ = ctx; badBytes = 0; reset(); }
+  void begin(FrameFn fn, void* ctx) { fn_ = fn; ctx_ = ctx; badBytes = 0; incomplete = 0; resyncs = 0; lastByteMs_ = 0; reset(); }
+  uint32_t incomplete;       // 2.4: partial frames dropped after the line went quiet
+  uint32_t resyncs;          // 2.4: frames that did not end in FF FF FF where expected
+
   void reset() { len_ = 0; need_ = 0; ff_ = 0; }
+
+  // 2.4: one byte with its arrival time (ms), for the incomplete-frame check
+  void feedAt(uint8_t b, uint32_t nowMs) { lastByteMs_ = nowMs; feed(b); }
+
+  // 2.4: call regularly. If a frame has been incomplete for timeoutMs (no
+  // more bytes came), it can never finish: the bytes are re-scanned for a
+  // complete frame (e.g. a touch event hidden behind a noise byte) and the
+  // rest is dropped. Without this, such a touch waited for the NEXT frame.
+  void poll(uint32_t nowMs, uint32_t timeoutMs) {
+    if (len_ == 0 || nowMs - lastByteMs_ < timeoutMs) return;
+    while (len_ > 0) {
+      uint8_t before = len_;
+      resync();
+      if (len_ >= before) break;
+    }
+    if (len_ > 0) { badBytes += len_; reset(); }
+    incomplete++;
+  }
 
   void feed(uint8_t b) {
     if (len_ == 0) {
@@ -295,6 +335,7 @@ class NexParser {
     uint8_t n = len_ - 1;
     memcpy(rest, buf_ + 1, n);
     badBytes++;                                      // the dropped first byte
+    resyncs++;
     reset();
     for (uint8_t i = 0; i < n; i++) feed(rest[i]);   // depth is bounded by MAXLEN
   }
@@ -302,6 +343,7 @@ class NexParser {
   void*   ctx_ = 0;
   uint8_t buf_[MAXLEN];
   uint8_t len_ = 0, need_ = 0, ff_ = 0;
+  uint32_t lastByteMs_ = 0;
 };
 
 // ---------------------------------------------------------------------
@@ -326,6 +368,12 @@ enum EventType : uint8_t {
   EV_RESOURCE_LOW,      // arg: 1 = heap low, 2 = a task stack low
   EV_TOUCH_REJECTED,    // arg: 1 = duplicate, 2 = inside a noise burst
   EV_SAFE_STATE_FAIL,   // output found not in its safe state at boot / resume (forced safe again)
+  // 2.4 (appended)
+  EV_SAMPLER_OVERRUN,   // repeated pressure-sampler overruns (arg = overruns in a row)
+  EV_DEADLINE_MISS,     // a task started late (arg = watchdog client id)
+  EV_PWM_DEVIATION,     // pump PWM frequency (1) or duty (2) read back wrong
+  EV_EMC_FAULT,         // a fault while an EMC test mode runs (arg = EMC_FAULT_* code in the .ino)
+  EV_FLASH_SLOW,        // a diagnostic flash write delayed the control loop (arg = ms, max 255)
   EV_COUNT
 };
 
@@ -336,14 +384,21 @@ inline const char* eventName(uint8_t t) {
     "therapy-start", "therapy-stop", "emc-mode", "end-asked", "end-cancelled", "technical-alarm", "mute",
     "sampler-stall", "end-held-5s-stop", "page-restored", "task-restarted(soft)",
     "brownout", "sampler-restarted", "pump-pwm-reinit", "settings-check-failed", "resume-blocked",
-    "battery-low", "battery-reading-invalid", "resource-low", "touch-rejected", "safe-state-forced"
+    "battery-low", "battery-reading-invalid", "resource-low", "touch-rejected", "safe-state-forced",
+    "sampler-overruns", "deadline-missed", "pwm-deviation", "EMC-TEST-FAULT", "flash-write-slow"
   };
   return t < EV_COUNT ? n[t] : "?";
 }
 
-struct EventEntry { uint32_t ms; uint16_t boot; uint8_t type; uint8_t arg; };
+// 2.4: every entry carries its own check byte (a corrupted entry is shown as such)
+struct EventEntry { uint32_t ms; uint16_t boot; uint8_t type; uint8_t arg; uint8_t chk; uint8_t pad[3]; };
 
-static const uint32_t EVLOG_MAGIC = 0x4C4D4531u;   // "LME1"
+inline uint8_t entryCheck(const EventEntry& x) {
+  uint32_t h = fnv1a(&x, (uint32_t)offsetof(EventEntry, chk));
+  return (uint8_t)(h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24) ^ 0xA5);
+}
+
+static const uint32_t EVLOG_MAGIC = 0x4C4D4532u;   // "LME2" (2.4: entry format changed)
 static const int      EVLOG_N     = 64;
 
 struct EventLog {
@@ -358,7 +413,9 @@ struct EventLog {
   void clear() { memset(this, 0, sizeof(*this)); magic = EVLOG_MAGIC; hdrCrc = hdrSum(); }
   void add(uint32_t ms, uint16_t boot, uint8_t type, uint8_t arg) {
     EventEntry& x = e[head];
+    memset(&x, 0, sizeof(x));
     x.ms = ms; x.boot = boot; x.type = type; x.arg = arg;
+    x.chk = entryCheck(x);
     head = (uint16_t)((head + 1) % EVLOG_N);
     if (count < EVLOG_N) count++;
     total++;
@@ -366,6 +423,9 @@ struct EventLog {
   }
   // i = 0 is the oldest kept entry
   const EventEntry& at(int i) const { return e[(head + EVLOG_N - count + i) % EVLOG_N]; }
+  // 2.4: per-entry integrity
+  bool entryValid(int i) const { const EventEntry& x = at(i); return x.chk == entryCheck(x) && x.type < EV_COUNT; }
+  int corruptEntries() const { int n = 0; for (int i = 0; i < count; i++) if (!entryValid(i)) n++; return n; }
 };
 
 // ---------------------------------------------------------------------
@@ -537,8 +597,11 @@ struct TouchGuard {
   }
   Verdict check(uint32_t now, uint8_t pg, uint8_t cp, uint8_t evt, bool critical, uint32_t dupMs, uint32_t quietMs) {
     if (have && pg == page && cp == comp && evt == ev && now - lastMs < dupMs) { duplicates++; return DUPLICATE; }
-    have = true; page = pg; comp = cp; ev = evt; lastMs = now;
+    // 2.4 fix: a press refused for noise is NOT remembered as "the last
+    // event", so the user's retry is judged on its own (2.3 dropped a retry
+    // within 300 ms as a "duplicate" of the refused press).
     if (critical && noiseSeen && now - lastNoiseMs < quietMs) { noisy++; return NOISY; }
+    have = true; page = pg; comp = cp; ev = evt; lastMs = now;
     return ACCEPT;
   }
 };
@@ -582,6 +645,72 @@ inline int battBurstsPlausible(const uint16_t* b, int n, int trim, uint16_t rail
   if ((uint16_t)(hi - lo) > maxSpread) return 2;
   return 0;
 }
+
+// ---------------------------------------------------------------------
+// 17. SampleTiming (2.4): watches the 4 kHz sampler. Call sample() with the
+//     time (us) of every sample. A gap >= 2 periods is an overrun (samples
+//     were missed); burstN overruns in a row = "repeated overruns" (latched
+//     until clearRepeated()).
+//     DeadlineMonitor: the same for a task loop (ms): gap > deadline = miss.
+// ---------------------------------------------------------------------
+struct SampleTiming {
+  uint32_t lastUs, intervals, late, missedEst, maxGapUs, consecLate, maxConsecLate, bursts;
+  bool primed, repeated;
+  void reset() { memset(this, 0, sizeof(*this)); }
+  void clearRepeated() { repeated = false; }
+  void sample(uint32_t nowUs, uint32_t periodUs, uint8_t burstN) {
+    if (!primed) { primed = true; lastUs = nowUs; return; }
+    uint32_t gap = nowUs - lastUs;
+    lastUs = nowUs;
+    intervals++;
+    if (gap > maxGapUs) maxGapUs = gap;
+    if (periodUs == 0) return;                         // invalid period: count nothing
+    if (gap >= 2 * periodUs) {
+      late++;
+      missedEst += gap / periodUs - 1;
+      consecLate++;
+      if (consecLate > maxConsecLate) maxConsecLate = consecLate;
+      if (burstN > 0 && consecLate == burstN) { bursts++; repeated = true; }
+    } else {
+      consecLate = 0;
+    }
+  }
+};
+
+struct DeadlineMonitor {
+  uint32_t lastMs, runs, misses, maxGapMs, windowMaxGapMs, maxRunUs;
+  bool primed;
+  void reset() { memset(this, 0, sizeof(*this)); }
+  // call at the start of each run; true = this run started late (deadline missed)
+  bool tick(uint32_t nowMs, uint32_t deadlineMs) {
+    runs++;
+    if (!primed) { primed = true; lastMs = nowMs; return false; }
+    uint32_t gap = nowMs - lastMs;
+    lastMs = nowMs;
+    if (gap > maxGapMs) maxGapMs = gap;
+    if (gap > windowMaxGapMs) windowMaxGapMs = gap;
+    if (deadlineMs && gap > deadlineMs) { misses++; return true; }
+    return false;
+  }
+  void runTime(uint32_t us) { if (us > maxRunUs) maxRunUs = us; }
+  uint32_t takeWindowMax() { uint32_t m = windowMaxGapMs; windowMaxGapMs = 0; return m; }
+};
+
+// ---------------------------------------------------------------------
+// 18. LinkRecoveryPlan (2.4): what to do on the n-th recovery step of a lost
+//     display link, and when the next step comes. Even steps: level shifter
+//     + UART re-init; odd steps: restart the display. The first fastSteps
+//     come every fastGap, then every slowGap, for ever (bounded rate: the
+//     display is restarted at most once per 2 x slowGap when the link never
+//     comes back). The step counter saturates at 250.
+// ---------------------------------------------------------------------
+struct LinkRecoveryPlan {
+  static bool restartsDisplay(uint8_t step) { return (step & 1) != 0; }
+  static uint32_t gapAfter(uint8_t step, uint32_t fastGap, uint8_t fastSteps, uint32_t slowGap) {
+    return step < fastSteps ? fastGap : slowGap;
+  }
+  static uint8_t next(uint8_t step) { return step < 250 ? (uint8_t)(step + 1) : step; }
+};
 
 // ---------------------------------------------------------------------
 // 10. Self tests. Same code on the PC (host_tests.cpp) and on the device
@@ -637,6 +766,57 @@ inline float simOld(float dc, float a1k, float fm, float amains, uint32_t seed) 
     s[k] = (uint16_t)(v + 0.5f);
   }
   return trimmedMeanU16(s, 16, 4);
+}
+
+// 2.4: like simRing, with imperfect sampling.
+//   missPct   : % of samples that never come (timer overrun)
+//   latePct   : % of samples taken 120 us late
+//   railPct   : % of samples at the 3300 mV rail (ESD / saturation, invalid)
+//   garbagePct: % of samples with a random IN-RANGE value (corrupted, not detectable one by one)
+inline float simRingEx(float dc, float a1k, float amains, int missPct, int latePct, int railPct, int garbagePct, uint32_t seed) {
+  PressureRing r; r.reset();
+  Lcg rng(seed * 31 + 7);
+  const float PI2 = 6.28318530718f;
+  float ph1 = rng.uni() * PI2, ph2 = rng.uni() * PI2;
+  for (int k = 0; k < 1600; k++) {
+    if ((int)(rng.next() % 100) < missPct) continue;
+    float t = k * 250e-6f + (((int)(rng.next() % 100) < latePct) ? 120e-6f : 0.0f);
+    float v = dc + a1k * sinf(PI2 * 1000.0f * t + ph1) + amains * sinf(PI2 * 50.0f * t + ph2);
+    if ((int)(rng.next() % 100) < railPct) v = 3300.0f;
+    else if ((int)(rng.next() % 100) < garbagePct) v = 40.0f + (float)(rng.next() % 3200);
+    if (v < 0) v = 0;
+    r.push((uint16_t)(v + 0.5f), 40, 3250);
+  }
+  float mv = 0; int nv = 0;
+  ringReading(r, 60, 10, &mv, &nv);
+  return mv;
+}
+
+// 2.4: step response of the whole pressure chain as the firmware runs it:
+// 4 kHz ring -> 100 ms trimmed window read every 50 ms -> jump filter
+// (rise with the pump running is never held) -> IIR 0.5. Returns ms until
+// 90 % of a 100 mmHg step is reached (-1 = never within 2 s).
+inline int filterStepMs(bool rise) {
+  const float MV = 7.92f;                               // mV per mmHg
+  float v0 = rise ? 100.0f : 200.0f, v1 = rise ? 200.0f : 100.0f;
+  PressureRing r; r.reset();
+  JumpFilter j; j.reset();
+  float vac = v0;
+  for (int k = 0; k < 800; k++) r.push((uint16_t)(3000 - v0 * MV), 40, 3250);   // settled at v0
+  j.update(v0, 25, 3, 0);
+  for (int ms = 0; ms <= 2000; ms++) {
+    for (int s4 = 0; s4 < 4; s4++) r.push((uint16_t)(3000 - v1 * MV), 40, 3250);
+    if ((ms + 1) % 50 == 0) {
+      float mv = 0; int nv = 0;
+      if (!ringReading(r, 60, 10, &mv, &nv)) continue;
+      float inst = (3000 - mv) / MV;
+      bool pumpRising = rise && inst >= j.last;
+      float v = j.update(inst, pumpRising ? 1e9f : 25.0f, 3, 0);
+      vac = 0.5f * vac + 0.5f * v;
+      if (fabsf(vac - v1) <= 0.1f * fabsf(v1 - v0)) return ms + 1;
+    }
+  }
+  return -1;
 }
 
 struct ParserCapture { int frames; uint8_t last[8]; uint8_t lastLen; int touches; };
@@ -780,9 +960,13 @@ inline TestStats runSelfTests(PrintFn out) {
     lg.clear();
     for (int i = 0; i < 70; i++) lg.add((uint32_t)i, 1, EV_ALARM_ON, (uint8_t)i);
     bool ok = lg.valid() && lg.count == EVLOG_N && lg.total == 70 && lg.at(0).arg == 6 && lg.at(EVLOG_N - 1).arg == 69;
+    ok = ok && lg.corruptEntries() == 0;
+    lg.e[5].arg ^= 0x40;                                // 2.4: one corrupted ENTRY must be detected
+    int bad = lg.corruptEntries();
+    ok = ok && bad == 1;
     lg.hdrCrc ^= 1;                                     // corrupted header must be detected
     ok = ok && !lg.valid();
-    snprintf(d, sizeof(d), "ring keeps newest %d of 70, corruption detected", EVLOG_N);
+    snprintf(d, sizeof(d), "ring keeps newest %d of 70, header + %d corrupted entry detected", EVLOG_N, bad);
     tReport(out, st, ok, "event log", d);
   }
   // --- M. END must be held 5 s (2.2, 2.3: no popup, finger on the button) ---
@@ -913,6 +1097,169 @@ inline TestStats runSelfTests(PrintFn out) {
     int spread = battBurstsPlausible(b, 20, 2, 5, 4090, 120);
     snprintf(d, sizeof(d), "normal %d, 2 spikes %d, rail %d, spread %d (0 = ok)", okv, spikes, rail, spread);
     tReport(out, st, okv == 0 && spikes == 0 && rail == 1 && spread == 2, "battery reading plausibility", d);
+  }
+  // --- T. Pressure filter with missing, delayed and corrupted samples (2.4) ---
+  {
+    float wMiss = 0, wDelay = 0, wCorrupt = 0;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+      float e1 = fabsf(simRingEx(1500, 300, 100, 10, 0, 0, 0, seed) - 1500);    // 10 % samples missing
+      float e2 = fabsf(simRingEx(1500, 300, 100, 0, 3, 0, 0, seed) - 1500);     // 3 % samples late (+120 us)
+      float e3 = fabsf(simRingEx(1500, 300, 100, 0, 0, 10, 1, seed) - 1500);    // 10 % at the rail + 1 % garbage
+      if (e1 > wMiss) wMiss = e1;
+      if (e2 > wDelay) wDelay = e2;
+      if (e3 > wCorrupt) wCorrupt = e3;
+    }
+    // limit 2.5 mmHg (19.8 mV) with a 300 mV (= 38 mmHg) ripple: a block that misses a sample
+    // cannot cancel the ripple, so missing samples DO cost accuracy - this shows how much.
+    snprintf(d, sizeof(d), "300 mV ripple: 10 %% missing %.1f mV, 3 %% late %.1f mV, 10 %% rail + 1 %% garbage %.1f mV (7.9 mV = 1 mmHg)", wMiss, wDelay, wCorrupt);
+    tReport(out, st, wMiss < 19.8f && wDelay < 19.8f && wCorrupt < 19.8f, "filter: missing / delayed / corrupted samples", d);
+  }
+  // --- U. Repeated sampler overruns (2.4) ---
+  {
+    SampleTiming t; t.reset();
+    uint32_t us = 0;
+    for (int i = 0; i < 400; i++) { us += 250; t.sample(us, 250, 5); }        // normal
+    us += 600; t.sample(us, 250, 5);                                           // one overrun
+    for (int i = 0; i < 10; i++) { us += 250; t.sample(us, 250, 5); }
+    bool single = !t.repeated && t.late == 1;
+    for (int i = 0; i < 6; i++) { us += 1000; t.sample(us, 250, 5); }          // 6 overruns in a row
+    bool rep = t.repeated && t.bursts == 1 && t.maxConsecLate == 6;
+    SampleTiming z; z.reset(); z.sample(0, 0, 5); z.sample(5000, 0, 5);        // invalid period: no crash, no count
+    snprintf(d, sizeof(d), "single overrun ignored, %lu in a row flagged, ~%lu samples missed",
+             (unsigned long)t.maxConsecLate, (unsigned long)t.missedEst);
+    tReport(out, st, single && rep && z.late == 0, "repeated sampler overruns detected", d);
+  }
+  // --- V. Parser: incomplete, truncated and unexpected frames (2.4) ---
+  {
+    ParserCapture c; memset(&c, 0, sizeof(c));
+    NexParser p; p.begin(captureFrame, &c);
+    uint32_t t = 0;
+    // A: a truncated touch "65 04 05" stays in the buffer; 200 ms later the display sends
+    // "01 FF FF FF" (instruction OK). Without the flush the two would join into a FALSE
+    // touch (65 04 05 01 FF FF FF = END press on page 4). With poll() the stale bytes are dropped.
+    const uint8_t a1[] = { 0x65, 0x04, 0x05 };
+    const uint8_t a2[] = { 0x01, 0xFF, 0xFF, 0xFF };
+    for (unsigned i = 0; i < sizeof(a1); i++) p.feedAt(a1[i], t++);
+    p.poll(t + 200, 50);
+    int before = c.touches, fb = c.frames;
+    for (unsigned i = 0; i < sizeof(a2); i++) p.feedAt(a2[i], t + 200);
+    bool okA = c.touches == before && c.frames == fb + 1 && c.last[0] == 0x01;
+    const uint8_t b[] = { 0x65, 0x04, 0x05 };                               // truncated touch, then silence
+    for (unsigned i = 0; i < sizeof(b); i++) p.feedAt(b[i], 1000);
+    p.poll(1200, 50);
+    bool okB = p.incomplete >= 1;
+    const uint8_t q[] = { 0x66, 0x02, 0xFF, 0xFF, 0xFF, 0x70, 0x41, 0xFF, 0xFF, 0xFF,  // page frame + unexpected string frame
+                          0x65, 0x09, 0x06, 0x01, 0xFF, 0xFF, 0xFF };
+    int t0 = c.touches;
+    for (unsigned i = 0; i < sizeof(q); i++) p.feedAt(q[i], 2000);
+    bool okC = c.touches == t0 + 1;
+    Lcg rng(77);                                                            // 20 000 bytes of random frames
+    for (int i = 0; i < 20000; i++) p.feedAt((uint8_t)(rng.next() >> 24), 3000 + (uint32_t)i / 10);
+    p.poll(10000, 50);
+    const uint8_t g[] = { 0x65, 0x04, 0x05, 0x01, 0xFF, 0xFF, 0xFF };
+    int t1 = c.touches;
+    for (unsigned i = 0; i < sizeof(g); i++) p.feedAt(g[i], 10001);
+    bool okD = c.touches == t1 + 1;
+    snprintf(d, sizeof(d), "stale partial + new bytes: %s, truncated %s, unexpected %s, after 20k random bytes %s",
+             okA ? "no false touch" : "FALSE TOUCH", okB ? "dropped" : "STUCK", okC ? "skipped" : "BAD", okD ? "ok" : "BAD");
+    tReport(out, st, okA && okB && okC && okD, "parser: incomplete / unexpected frames", d);
+  }
+  // --- W. TouchGuard: a refused noisy press can be retried (2.4 fix) ---
+  {
+    TouchGuard g; g.reset();
+    g.noise(1000, 4, 2);
+    bool r1 = g.check(1020, 3, 2, 1, true, 300, 150) == TouchGuard::NOISY;   // refused in the burst
+    bool r2 = g.check(1200, 3, 2, 1, true, 300, 150) == TouchGuard::ACCEPT;  // retry 180 ms later: accepted
+    bool r3 = g.check(1250, 3, 2, 1, true, 300, 150) == TouchGuard::DUPLICATE;
+    snprintf(d, sizeof(d), "noisy press refused, retry accepted, its duplicate dropped");
+    tReport(out, st, r1 && r2 && r3, "touch guard retry after a noisy press", d);
+  }
+  // --- X. Invalid filter / timing parameters (2.4) ---
+  {
+    PressureRing r; r.reset();
+    for (int k = 0; k < 400; k++) r.push(1500, 40, 3250);
+    float mv = 0; int nv = 0;
+    bool a = !ringReading(r, 0, 10, &mv, &nv) && !ringReading(r, 101, 10, &mv, &nv) &&
+             !ringReading(r, 60, 50, &mv, &nv) && !ringReading(r, 60, -1, &mv, &nv) && ringReading(r, 60, 10, &mv, &nv);
+    JumpFilter j; j.reset();
+    j.update(100, 25, 3, 0);
+    bool held = false;
+    float v = j.update(200, -5, 3, &held);                       // invalid step: passes, never frozen
+    bool b = v == 200 && !held;
+    bool c2 = rampUp(10, 255, -1, 0.05f) == 10 && rampUp(10, 255, 850, 0) == 10 && rampUp(10, 0, -1, 0.05f) == 0;
+    snprintf(d, sizeof(d), "bad window/trim -> no reading, bad jump step -> pass-through, bad ramp -> no rise (stop still works)");
+    tReport(out, st, a && b && c2, "invalid filter / timing parameters", d);
+  }
+  // --- Y. Repeated UART failures and recovery limits (2.4) ---
+  {
+    // link never comes back for 2 hours: count recovery actions
+    uint32_t t = 0; uint8_t step = 0; int restarts = 0, reinits = 0, inFirstMin = 0;
+    while (t < 7200000u) {
+      if (LinkRecoveryPlan::restartsDisplay(step)) restarts++; else reinits++;
+      if (t < 60000u) inFirstMin++;
+      t += LinkRecoveryPlan::gapAfter(step, 3000, 6, 30000);
+      step = LinkRecoveryPlan::next(step);
+    }
+    bool okPlan = inFirstMin <= 12 && restarts <= 125 && step <= 250;
+    // parser fed with 500 corrupted frames, then works again at once
+    ParserCapture c; memset(&c, 0, sizeof(c));
+    NexParser p; p.begin(captureFrame, &c);
+    Lcg rng(5);
+    for (int i = 0; i < 500; i++) {
+      uint8_t f[7] = { 0x65, 0x04, 0x05, 0x01, 0xFF, 0xFF, 0xFF };
+      f[1 + rng.next() % 6] ^= (uint8_t)(1 + rng.next() % 255);         // one byte damaged
+      for (int k = 0; k < 7; k++) p.feedAt(f[k], (uint32_t)i);
+    }
+    p.poll(100000, 50);
+    int t0 = c.touches;
+    const uint8_t g[] = { 0x65, 0x04, 0x05, 0x01, 0xFF, 0xFF, 0xFF };
+    for (unsigned i = 0; i < sizeof(g); i++) p.feedAt(g[i], 100001);
+    bool okParser = c.touches == t0 + 1;
+    RecoveryBudget bud; bud.reset();
+    int allowed = 0;
+    for (uint32_t k = 0; k < 100; k++) if (bud.allow(k * 1000, 600000, 3)) allowed++;   // 100 task hangs in 100 s
+    snprintf(d, sizeof(d), "2 h lost: %d rest, %d re-init (%d in 1st min); parser after 500 bad frames %s; soft restarts %d/100",
+             restarts % 1000, reinits % 1000, inFirstMin % 100, okParser ? "ok" : "BAD", allowed % 1000);
+    tReport(out, st, okPlan && okParser && allowed == 3, "repeated UART failures, recovery limits", d);
+  }
+  // --- Z. Filter delay (window + jump filter + IIR) stays small (2.4) ---
+  {
+    int riseMs = filterStepMs(true), fallMs = filterStepMs(false);
+    snprintf(d, sizeof(d), "100 mmHg step -> 90 %% after %d ms (rise, pump on) / %d ms (fall, incl. jump hold)", riseMs, fallMs);
+    tReport(out, st, riseMs > 0 && riseMs <= 250 && fallMs > 0 && fallMs <= 400, "filter delay acceptable for the PID", d);
+  }
+  // --- AA. Simultaneous disturbances: pressure + display + input (2.4) ---
+  {
+    float e = 0;
+    for (uint32_t seed = 1; seed <= 10; seed++) {
+      float x = fabsf(simRingEx(1500, 300, 100, 5, 2, 5, 1, seed) - 1500);    // ripple+mains+missing+late+rail+garbage
+      if (x > e) e = x;
+    }
+    ParserCapture c; memset(&c, 0, sizeof(c));
+    NexParser p; p.begin(captureFrame, &c);
+    Lcg rng(99);
+    int sent = 0;
+    for (int i = 0; i < 20000; i++) {
+      if (i % 400 == 0) {
+        const uint8_t t[] = { 0x65, 0x04, 0x05, 0x01, 0xFF, 0xFF, 0xFF };
+        for (unsigned k = 0; k < sizeof(t); k++) p.feedAt(t[k], (uint32_t)i);
+        sent++;
+      } else {
+        uint8_t b = (uint8_t)(rng.next() >> 24);
+        if (b == 0x65) b = 0x64;
+        p.feedAt(b, (uint32_t)i);
+      }
+      if (i % 50 == 0) p.poll((uint32_t)i + 100, 50);
+    }
+    Debouncer db; db.reset(true);
+    int falsePress = 0;
+    for (int i = 0; i < 2000; i++) {                            // 1-sample spikes on the button, 10 % of samples
+      bool raw = (rng.next() % 10) != 0;
+      if (db.update(raw, 2) && !db.state) falsePress++;
+      if (!db.state) { db.update(true, 2); db.update(true, 2); }
+    }
+    snprintf(d, sizeof(d), "pressure error %.2f mV, touches %d/%d, false button presses %d", e, c.touches, sent, falsePress);
+    tReport(out, st, e < 19.8f && c.touches >= sent * 95 / 100 && falsePress < 25, "simultaneous disturbances", d);
   }
   return st;
 }
