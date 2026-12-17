@@ -1,6 +1,7 @@
 /*
  * =====================================================================
- *  emc_core.h  -  Leo Med NPWT controller, firmware 2.4-EMC
+ *  emc_core.h  -  Leo Med NPWT controller, firmware 2.5-EMC
+ *  (2.5: pushAt() handles the 71.6 min wrap of the 32-bit us clock)
  * ---------------------------------------------------------------------
  *  Pure C++ building blocks used by the firmware. Nothing in this file
  *  touches the hardware or Arduino, so the SAME code is
@@ -102,9 +103,55 @@ struct PressureRing {
   uint32_t lowSamples;          // 2.3: of these, below lo  (ADC at 0 V: sensor output / wire shorted)
   uint32_t highSamples;         // 2.3: of these, above hi  (ADC saturated: open input, RF / ESD spike)
 
+  uint32_t curBlk;              // 2.4: time slot (ms) of the block being filled (pushAt)
+  bool     slotPrimed;
+  uint32_t lostBlocks;          // 2.4: whole 1 ms blocks without any sample (timer stalled)
+
   void reset() { memset(this, 0, sizeof(*this)); }
 
-  // One sample. NOT thread-safe: the firmware calls it inside a spinlock.
+  // 2.4: close the current block and store it (0 = invalid)
+  void closeBlock() {
+    uint16_t v = 0;
+    if (nIn > 0 && nValid >= PR_SAMPLES_PER_BLOCK - 1) {
+      v = (uint16_t)((acc + nValid / 2) / nValid);
+      if (v == 0) v = 1;
+    }
+    storeBlock(v);
+    acc = 0; nIn = 0; nValid = 0;
+  }
+  void storeBlock(uint16_t v) {
+    blk[head] = v;
+    head = (uint16_t)((head + 1) % PR_BLOCKS);
+    if (filled < PR_BLOCKS) filled++;
+  }
+
+  // 2.4: one sample WITH its time (us). The block is chosen by the time, not by
+  // counting: every block is exactly one real millisecond (= one period of the
+  // 1 kHz test modulation), whatever the timer jitter. A late sample still
+  // lands in its own millisecond; a millisecond whose samples were lost
+  // becomes an invalid block instead of shifting all later blocks.
+  // NOT thread-safe: the firmware calls it inside a spinlock.
+  void pushAt(uint16_t mv, uint32_t tUs, uint16_t lo, uint16_t hi) {
+    uint32_t b = tUs / 1000u;
+    if (!slotPrimed) { slotPrimed = true; curBlk = b; }
+    if (b != curBlk) {
+      closeBlock();
+      uint32_t skipped = b - curBlk - 1;              // whole milliseconds without a sample
+      // 2.5: the us clock is 32 bit and wraps every 71.6 min (b jumps back to ~0):
+      // that is not a gap. Before, it filled the window with 100 invalid blocks
+      // (~60 ms without a reading, pump paused) once every 71.6 minutes.
+      if (b < curBlk || skipped > 1000000u) skipped = 0;
+      if (skipped > PR_BLOCKS) skipped = PR_BLOCKS;
+      for (uint32_t i = 0; i < skipped; i++) { storeBlock(0); lostBlocks++; }
+      curBlk = b;
+    }
+    samples++;
+    if (mv >= lo && mv <= hi) { acc += mv; nValid++; }
+    else { badSamples++; if (mv < lo) lowSamples++; else highSamples++; }
+    if (nIn < 255) nIn++;
+  }
+
+  // One sample, blocks by count (used by the PC simulations). NOT thread-safe.
   void push(uint16_t mv, uint16_t lo, uint16_t hi) {
     samples++;
     if (mv >= lo && mv <= hi) { acc += mv; nValid++; }
@@ -1113,6 +1160,45 @@ inline TestStats runSelfTests(PrintFn out) {
     // cannot cancel the ripple, so missing samples DO cost accuracy - this shows how much.
     snprintf(d, sizeof(d), "300 mV ripple: 10 %% missing %.1f mV, 3 %% late %.1f mV, 10 %% rail + 1 %% garbage %.1f mV (7.9 mV = 1 mmHg)", wMiss, wDelay, wCorrupt);
     tReport(out, st, wMiss < 19.8f && wDelay < 19.8f && wCorrupt < 19.8f, "filter: missing / delayed / corrupted samples", d);
+  }
+  // --- T2. Time-slotted blocks (pushAt): timer jitter and missing samples (2.4) ---
+  {
+    float wJit = 0, wMiss = 0;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+      for (int mode = 0; mode < 2; mode++) {
+        PressureRing r; r.reset();
+        Lcg rng(seed * 13 + (uint32_t)mode);
+        const float PI2 = 6.28318530718f;
+        float ph = rng.uni() * PI2;
+        for (int k = 0; k < 1600; k++) {
+          if (mode == 1 && (rng.next() % 100) < 10) continue;            // 10 % of the samples never come
+          int jit = mode == 0 ? (int)(rng.next() % 121) - 60 : 0;         // +/- 60 us jitter
+          uint32_t tUs = (uint32_t)(100000 + k * 250 + 125 + jit);
+          float v = 1500.0f + 300.0f * sinf(PI2 * 1000.0f * tUs * 1e-6f + ph);
+          r.pushAt((uint16_t)(v + 0.5f), tUs, 40, 3250);
+        }
+        float mv = 0; int nv = 0;
+        ringReading(r, 60, 10, &mv, &nv);
+        float e = fabsf(mv - 1500.0f);
+        if (mode == 0 && e > wJit) wJit = e;
+        if (mode == 1 && e > wMiss) wMiss = e;
+      }
+    }
+    snprintf(d, sizeof(d), "300 mV 1 kHz ripple: +/-60 us jitter %.1f mV, 10 %% missing %.1f mV", wJit, wMiss);
+    tReport(out, st, wJit < 8.0f && wMiss < 19.8f, "time-slotted 1 ms blocks (jitter / missing)", d);
+  }
+  // --- T3. 32-bit microsecond clock wrap (2.5) ---
+  {
+    PressureRing r; r.reset();
+    uint32_t t = 4294967295u - 150000u;                 // 150 ms before the wrap
+    int noReading = 0;
+    for (int k = 0; k < 2400; k++) {                    // 600 ms across the wrap
+      r.pushAt(1500, t, 40, 3250);
+      t += 250;                                         // wraps through 0
+      if (k % 200 == 199) { float mv = 0; int nv = 0; if (!ringReading(r, 60, 10, &mv, &nv)) noReading++; }
+    }
+    snprintf(d, sizeof(d), "readings refused around the wrap: %d (lost blocks %lu)", noReading, (unsigned long)r.lostBlocks);
+    tReport(out, st, noReading == 0 && r.lostBlocks == 0, "pressure window across the 71.6 min clock wrap", d);
   }
   // --- U. Repeated sampler overruns (2.4) ---
   {
