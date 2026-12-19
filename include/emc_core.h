@@ -8,7 +8,7 @@
  *    1. compiled into the firmware, and
  *    2. compiled on a PC by host_tests/host_tests.cpp and tested there,
  *    3. tested again on the device by the "selftest" command.
- *
+ * 
  *  Contents
  *    1. fnv1a ...................... checksum for RTC-memory records
  *    2. trimmedMeanU16 ............. sort, drop extremes, average

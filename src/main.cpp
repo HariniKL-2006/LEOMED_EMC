@@ -737,9 +737,11 @@ static const uint32_t WD_TIMEOUT_MS[WD_COUNT] = {
 // If one of them hangs it is restarted ON ITS OWN: the pump control keeps
 // running and the therapy is not interrupted. The others (pump control,
 // countdown, buzzer = alarms) still restart the whole controller.
+
 static const bool WD_SOFT[WD_COUNT] = {
   false,         false,       true,    true,    true,    true,         false,        true
 };
+
 #define SOFT_RECOVERY_MAX        3        // soft restarts allowed ...
 #define SOFT_RECOVERY_WINDOW_MS  600000   // ... within 10 minutes, then a full (warm) restart
 struct WdTaskSpec { TaskFunction_t fn; const char* name; uint32_t stack; UBaseType_t prio; BaseType_t core; };
