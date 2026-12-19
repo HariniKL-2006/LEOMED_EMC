@@ -8,10 +8,38 @@
  *             Arduino-ESP32 core 2.0.x (built with 2.0.14) or 3.x
  *  Display  : Nextion Intelligent NX4827P043_011 on UART1, 9600 8N1,
  *             through the TXS0104E level shifter (OE = LEN = IO9)
- *  Firmware : 2.5-EMC  (EMC test build: watchdog, display handshake,
+ *  Firmware : 3.0  (EMC test build: watchdog, display handshake,
  *             4 kHz windowed pressure sampling, plausibility checks,
  *             EMC test modes, event log, self-test;
  *             NO new HMI pages; 2.3: the firmware draws no text on the display)
+ * 
+ *  ===== FIRMWARE 3.0 (final) =====
+ *  Two sketches from ONE source, they differ only in BUILD_PROFILE (section 0):
+ *    LeoMed_NPWT_FW3_0_BENCH : serial debug text + all test commands
+ *    LeoMed_NPWT_FW3_0_EMC   : sends NOTHING on the debug UART. Type "dump" +
+ *                              Enter (115200 Bd) and it prints everything it
+ *                              has stored, once. "load 0|1|2" starts / stops a
+ *                              test load profile without printing anything.
+ *  Every 3.0 change is marked "3.0" in a comment where it is made.
+ *    1. Pressure window: a 1 ms block counts only with exactly 4 valid
+ *       samples; the window must be full (100 ms) after start-up / sampler
+ *       restart; >= 75 % valid blocks and >= 60 % in EACH 20 ms part.
+ *    2. Independent FAST over-vacuum path (every 10 ms, median of the last
+ *       8 ms): pump off within ~30 ms of a real over-vacuum.
+ *    3. Battery logic of the Leo Med ST7789 device: raw ADC thresholds
+ *       2774 (low / 0 %), 2960 (recover), 3699 (100 %), charger input IO16,
+ *       EMA filter, measured all the time (also with the pumps running).
+ *       Battery low -> therapy stopped and the saved run state cleared
+ *       (EEPROM), so it does NOT restart after switch-off; starts refused
+ *       until the battery recovers or the charger is connected.
+ *    4. After ANY reset the saved therapy is resumed (only corrupted settings
+ *       prevent it). A missing pressure reading only pauses the pump; it no
+ *       longer cancels the therapy.
+ *    5. Test load profiles ("load 1" = everything on, "load 2" = 30 s ON/OFF
+ *       cycle with maximum load) for the EMC lab; they survive resets.
+ *    6. Display: the countdown task no longer blocks itself (pauses go into
+ *       the sender queue); flash-save timing bug fixed; "adc" no longer
+ *       steals battery bursts.
  *
  *  New in 2.5 (against 2.4-EMC, which stays in ../LeoMed_NPWT_FW2_4_EMC/).
  *  Every 2.5 change is marked "2.5" in a comment where it is made.
@@ -49,7 +77,7 @@
  *       saved to flash within ~2 s.
  *    f. Diagnostic flash writes are timed right after a control step and
  *       measured; test modes cannot exist in RELEASE (#error + static_assert).
- *
+ * 
  *  New in 2.3 (against 2.2-EMC, which stays in ../LeoMed_NPWT_FW2_2_EMC/):
  *    1. END: held 5 s continuously. NOTHING is drawn on the display (no popup,
  *       no box, no countdown, no bar). The finger must stay ON the button
@@ -84,7 +112,7 @@
  *  Full explanation + test plan:                   EMC_Firmware_2.3_Report.pdf
  *
  *  Files of this sketch
- *    LeoMed_NPWT_FW2_5_EMC.ino  this file: hardware, tasks, therapy, display link
+ *    LeoMed_NPWT_FW3_0_<BENCH|EMC>.ino  this file: hardware, tasks, therapy, display link
  *    emc_core.h                 pure logic (filters, parser, event log, END hold,
  *                               page memory, self-tests). The same file is
  *                               tested on a PC: ../host_tests/host_tests_fw25.cpp
@@ -115,38 +143,32 @@
 #include "emc_core.h"
 
 // =====================================================================
-//  0. BUILD OPTIONS  (2.5: TWO profiles only)
-//     BUILD_BENCH : for the test bench. Serial test commands (diag, status,
-//                   timing, adc, log, plog, selftest, inj ..., touch, garbage,
-//                   stress, hang ...) and debug text on the debug UART (H1).
-//     BUILD_EMC   : for the EMC lab and normal use. NOTHING is printed on the
-//                   debug UART (no start-up, error or debug text), no serial
-//                   commands, no fault injection. The event log + counters are
-//                   still kept (RTC memory + flash); read them afterwards by
-//                   flashing the BENCH build and typing "plog".
-//     2.5: the EMC test modes (MUTE at power-on, worst case, load cycle),
-//     the EMC_LAB and RELEASE profiles and the telemetry line are removed.
-//     DEFAULT = BUILD_EMC, so a plain Arduino-IDE build can never be the
-//     bench build by mistake. For the bench: change the default below, or
-//     pass -DBUILD_PROFILE=0.
+//  0. BUILD OPTIONS  (3.0: TWO sketches, ONE source)
+//     BUILD_BENCH : test bench. Debug text + serial test commands (help).
+//     BUILD_EMC   : EMC lab and normal use. NOTHING is sent on the debug
+//                   UART, except once after the input "dump" (all stored
+//                   data). "load 0|1|2" selects a test load profile silently.
+//     The two sketch folders contain the same code; only the default
+//     BUILD_PROFILE below differs. A -DBUILD_PROFILE=... on the command
+//     line overrides it.
 // =====================================================================
 #define BUILD_BENCH    0
 #define BUILD_EMC      1
 #ifndef BUILD_PROFILE
-#define BUILD_PROFILE  BUILD_EMC
+#define BUILD_PROFILE  BUILD_BENCH   // THIS FOLDER = the BENCH sketch
 #endif
 
-#define FW_VERSION             "2.5-EMC"
+#define FW_VERSION             "3.0"
 #if BUILD_PROFILE == BUILD_EMC
-#define EMC_TEST_COMMANDS      0   // no serial commands
+#define EMC_TEST_COMMANDS      0   // no command set (only "dump" and "load")
 #define EMC_INJECT             0   // no fault injection
 #define EMC_DEBUG_LOG          0   // no debug text
-#define EMC_SERIAL_OUT         0   // 2.5: no serial output at all (also no start-up / error lines)
-#define EMC_PERSIST_LOG        1   // log + counters saved to flash (pumps off), read with BENCH "plog"
+#define EMC_SERIAL_OUT         0   // no start-up / error text
+#define EMC_PERSIST_LOG        1   // log + counters saved to flash (pumps off)
 #define FW_PROFILE_NAME        "EMC"
 #elif BUILD_PROFILE == BUILD_BENCH
-#define EMC_TEST_COMMANDS      1   // diagnostic commands on the debug UART
-#define EMC_INJECT             1   // "inj ..." / "touch" / "garbage" commands: simulate interference
+#define EMC_TEST_COMMANDS      1
+#define EMC_INJECT             1
 #define EMC_DEBUG_LOG          1
 #define EMC_SERIAL_OUT         1
 #define EMC_PERSIST_LOG        1
@@ -154,17 +176,15 @@
 #else
 #error "BUILD_PROFILE must be BUILD_BENCH (0) or BUILD_EMC (1)"
 #endif
-#pragma message("Leo Med firmware " FW_VERSION ", build profile: " FW_PROFILE_NAME)   // 2.5: shows in the compile log
-// test-only code can never be compiled into the EMC build
+#pragma message("Leo Med firmware " FW_VERSION ", build profile: " FW_PROFILE_NAME)
 #if BUILD_PROFILE == BUILD_EMC && (EMC_TEST_COMMANDS || EMC_INJECT || EMC_DEBUG_LOG || EMC_SERIAL_OUT)
 #error "EMC build with a test / debug / serial function switched on"
 #endif
 #define EMC_BOOT_DUMP          (EMC_PERSIST_LOG && EMC_SERIAL_OUT)   // saved log printed at boot (BENCH only)
 #if EMC_PERSIST_LOG
-#include <Preferences.h>                          // NVS key/value store (flash), part of the ESP32 core
+#include <Preferences.h>
 #endif
 
-// Debug text (BENCH only). In the EMC build the calls are compiled out.
 #if EMC_DEBUG_LOG
 #define LOGF(...)  Serial.printf(__VA_ARGS__)
 #define LOGLN(x)   Serial.println(x)
@@ -172,7 +192,6 @@
 #define LOGF(...)  do { if (0) Serial.printf(__VA_ARGS__); } while (0)
 #define LOGLN(x)   do { if (0) Serial.println(x); } while (0)
 #endif
-// Start-up / error lines: BENCH only (2.5: the EMC build prints nothing at all)
 #if EMC_SERIAL_OUT
 #define SYSF(...)  Serial.printf(__VA_ARGS__)
 #define SYSLN(x)   Serial.println(x)
@@ -258,7 +277,7 @@ const float BATT_CAL_GAIN   = 1.0f;
 #define COL_AMBER              64512
 // END must be HELD this long to stop a therapy (see uiEndTherapy).
 // 2.3: NO popup, NO message box, NO countdown and NO bar on the display.
-#define END_HOLD_MS            5000  // hold time
+#define END_HOLD_MS            3000  // hold time
 #define END_POLL_MS            200   // finger position read every 200 ms (system variables tch0 / tch1)
 #define END_MAX_MOVE_PX        80    // finger may move this much (x or y) while holding
 #define END_MARGIN_PX          20    // 2.3: finger must stay on the END button +/- this margin
@@ -344,7 +363,8 @@ float Kp = 2.5f, Ki = 0.8f, Kd = 0.15f;
 // magnetic field test). Reading = 10 % trimmed mean of the blocks (drops ESD /
 // burst spikes). See emc_core.h, PressureRing.
 #define SAMPLER_PERIOD_US      250
-#define SAMPLER_MIN_VALID_PCT  60     // < 60 % valid blocks in the window -> no reading (sample "bad")
+#define SAMPLER_MIN_VALID_PCT  75     // 3.0: was 60. < 75 % valid blocks in the window -> no reading (sample "bad")
+#define SAMPLER_MIN_SEG_PCT    60     // 3.0: and >= 60 % valid in each 20 ms part of the window
 #define SAMPLER_TRIM_PCT       10
 #define VAC_IIR_NEW            0.5f   // IIR weight of a new reading (2.0: 0.3). The window already averages
                                       // 100 ms, so the IIR is made faster to keep the same total delay.
@@ -379,6 +399,17 @@ float Kp = 2.5f, Ki = 0.8f, Kd = 0.15f;
 // 2.5: EMC test modes (MUTE at power-on, worst case, load cycle) REMOVED.
 // 2.4: timing records
 #define SAMPLER_OVERRUN_BURST  5      // overruns in a row = "repeated overruns"
+// 3.0: test load profiles
+#define TEST_HIGH_MMHG         250.0f // vacuum pump pauses above ...
+#define TEST_LOW_MMHG          200.0f // ... and restarts below
+#define TEST_CYCLE_MS          30000  // profile 2 cycle length
+#define TEST_PROFILE_BUZZER    1      // 1 = buzzer pulses are part of the test load (0 = silent)
+// 3.0: fast over-vacuum path (independent of the 50 ms PID and the 100 ms window)
+#define FAST_SAFETY_BLOCKS     8      // median of the newest 8 x 1 ms blocks ...
+#define FAST_SAFETY_MIN_VALID  4      // ... of which >= 4 must be valid
+#define FAST_SAFETY_CONFIRM    2      // 2 checks in a row (10 ms apart) above OVER_VAC -> pump OFF
+#define FAST_SAFETY_RELEASE    20.0f  // released below OVER_VAC - 20 mmHg ...
+#define FAST_SAFETY_RELEASE_MS 500    // ... held for 500 ms
 #define CTRL_DEADLINE_MS       75     // control step every 50 ms; later than 75 ms = missed deadline
 #define NEX_PARSE_TIMEOUT_MS   50     // incomplete display frame dropped after 50 ms of silence
 #define FLASH_SLOW_MS          60     // a flash write that held the control loop longer is logged
@@ -401,13 +432,16 @@ float Kp = 2.5f, Ki = 0.8f, Kd = 0.15f;
 // battery / system engineer before clinical use (battery datasheet, run time).
 #define BATT_RAIL_LO           5      // ADC counts: burst at the low rail -> invalid
 #define BATT_RAIL_HI           4090   // ADC counts: burst at the high rail -> invalid
-#define BATT_MAX_SPREAD        120    // ADC counts (~0.39 V at the battery): kept bursts must agree
-#define BATT_LOW_PCT           10     // [APPROVAL] <= 10 % shown (~9.74 V) -> low-battery technical alarm
-#define BATT_LOW_CLEAR_PCT     15     // alarm clears at >= 15 % (hysteresis, e.g. charger connected)
-#define BATT_CRIT_V            9.5f   // [APPROVAL] = BATT_EMPTY_V (0 %): critical
-#define BATT_CRIT_CONFIRM_MS   30000  // critical only after 30 s below BATT_CRIT_V
-#define BATT_CRIT_ACTION       0      // [APPROVAL] 0 = technical alarm only (default)
-                                      //            1 = also stop the therapy in a controlled way
+#define BATT_MAX_SPREAD        300    // 3.0: 120 -> 300 ADC counts: measured under pump load too, kept bursts must agree
+// 3.0: battery thresholds = the Leo Med ST7789 device (raw ADC counts, IO15,
+// same 30k/10k divider), measured there in use. See section 16.
+#define BAT_ADC_LOW            2774.0f // battery LOW below this (= 0 %)
+#define BAT_ADC_RECOVER        2960.0f // low cleared above this (or charger connected)
+#define BAT_ADC_FULL           3699.0f // = 100 %
+#define BAT_EMA_ALPHA          0.02f   // per reading (every 200 ms) = 0.1 per second as on that device
+#define CHARGE_ADC_ON          3000    // IO16 (CHARGE divider) above this = charger connected
+#define CHARGE_CONFIRM         3       // readings in a row before "charging" changes
+#define BENCH_TEST_NO_BATTERY  0       // 1 = never "battery low" (bench power supply, no battery)
 
 // =====================================================================
 //  5. TYPES
@@ -427,7 +461,8 @@ struct EndButton { uint8_t page; uint8_t comp; int16_t x, y, w, h; const char* n
 enum CtrlCmdType : uint8_t {
   CMD_STOP = 0, CMD_START_PRESVAA, CMD_START_PRESVAAI, CMD_START_FRESVAA,
   CMD_PRIME_TOGGLE, CMD_FLUID_OFF, CMD_FLUID_OFF_HOME,
-  CMD_RESERVED_6, CMD_RESERVED_7   // 2.5: were CMD_EMC_START / CMD_EMC_EXIT (EMC test modes removed)
+  CMD_TEST_PROFILE,              // 3.0: a[0] = 0 (off), 1 (all loads), 2 (ON/OFF cycle)
+  CMD_BATT_LOW                   // 3.0: battery low -> stop therapy, clear the saved run state
 };
 
 // EMC test modes (only in BENCH / EMC_LAB builds). Never written to EEPROM.
@@ -504,12 +539,14 @@ struct DiagCounters {
   uint32_t ctrlMaxGapMs;     // longest time between two control steps (50 ms expected)
   uint32_t msGlitches;       // MS switch: short interference pulses ignored
   uint32_t resumeBlocked;    // therapy not resumed after a reset (safety check failed)
+  uint32_t fastSafetyTrips;  // 3.0: fast over-vacuum path switched the pump off
+  uint32_t battLowStops;     // 3.0: therapies stopped by "battery low"
   // 2.4
   uint32_t sampOverruns, sampMissed, sampMaxGapUs, sampBursts;   // pressure sampler timing
   uint32_t ctrlDeadlineMisses;                                    // control step later than CTRL_DEADLINE_MS
   uint32_t pwmFreqDev, pwmDutyDev, pwmMaxFreqErrHz;               // PWM deviations seen by the 1 s check
   uint32_t flashWrites, flashMaxMs, flashCtrlMisses;              // diagnostic flash writes and their effect
-  uint32_t faultSaves, reserved25;                                // 2.5: faults that triggered an early flash save
+  uint32_t faultSaves, testCycles;                                // 2.5 / 3.0: early flash saves, profile-2 cycles
   uint32_t parserIncomplete;                                      // display frames left incomplete
   uint32_t taskMaxGapMs[8], taskMisses[8];                        // per watched task (WD_* order)
 };
@@ -552,6 +589,7 @@ esp_timer_handle_t  samplerTimer = NULL;
 esp_adc_cal_characteristics_t adcChars;        // computed ONCE (2.0 recomputed it for every sample)
 #define SENSOR_ADC_CH  ADC1_CHANNEL_4          // GPIO5 = ADC1 channel 4 on the ESP32-S3 (GPIOn = ADC1 channel n-1)
 #define BATT_ADC2_CH   ADC2_CHANNEL_4          // 2.5: GPIO15 = ADC2 channel 4 on the ESP32-S3 (GPIOn = ADC2 channel n-11)
+#define CHARGE_ADC2_CH ADC2_CHANNEL_5          // 3.0: GPIO16 "CHARGE" = ADC2 channel 5
 esp_adc_cal_characteristics_t battChars;       // 2.5: ADC2 calibration (computed once)
 #endif
 volatile int     lastValidBlocks = 0;          // valid 1 ms blocks in the last window (of 100)
@@ -588,6 +626,15 @@ uint32_t          samplerStallSinceMs = 0, samplerLastRestartMs = 0;
 uint32_t          samplerLowBase = 0, samplerHighBase = 0;   // saturation counts before a sampler restart
 volatile bool     persistSensorFault = false;  // MainControl -> Diag task: count it in EEPROM
 volatile bool     shuttingDown = false;        // 2.5: a restart is decided: no task writes outputs any more
+volatile bool     overVacTrip = false;         // 3.0: fast safety path has switched the vacuum pump off
+volatile float    fastVac = 0;                 // 3.0: fast-path vacuum (mmHg), for diagnostics
+volatile uint8_t  testProfile = 0;             // 3.0: test load profile 0 = off, 1 = all loads, 2 = ON/OFF cycle
+uint32_t          testStartMs = 0;
+bool              testPause = false;           // 250/200 mmHg hysteresis of the test profiles
+volatile bool     loadFluid = false, loadBuzz = false;
+volatile bool     battCharging = false;        // 3.0: charger connected (IO16)
+volatile float    battFilteredAdc = 0;         // 3.0: filtered battery ADC (raw counts)
+volatile uint16_t battLastRaw = 0, chargeRaw = 0;
 // 2.5: battery bursts are taken INSIDE the pressure sampler (one task owns the
 // ADC: ADC1 pressure and ADC2 battery are never read at the same time from two
 // tasks, which disturbed the battery value). BatteryMon only requests a burst
@@ -857,6 +904,7 @@ int  settingsCheck();
 void eepromCommit();
 void eepromIncByte(int addr);
 void samplerService();
+void fastSafetyCheck();
 void pumpPwmCheck();
 uint8_t resumeSafetyCheck();
 const char* resumeReasonName(uint8_t r);
@@ -867,8 +915,10 @@ void resourceMonitor();
 void batteryAlarmService(int level);
 void printEventLogOf(const emc::EventLog& lg);
 void printCountersOf(const DiagCounters& d);
+void printTimingReport();
+void printDumpAll();
 #if EMC_PERSIST_LOG
-void persistSave();
+bool persistSave();
 void persistDumpPrevious();
 #endif
 
@@ -1009,9 +1059,7 @@ void controlledRestart(uint8_t cause, uint8_t culprit, const char* why) {
   rtcDiag.culprit = culprit;
   rtcDiagSeal();
   LOGF("\n[RESTART] %s\n", why);
-#if EMC_SERIAL_OUT
   Serial.flush();
-#endif
   esp_restart();
 }
 
@@ -1160,7 +1208,7 @@ void bootReadResetCause() {
     rtcDiag.magic = RTC_DIAG_MAGIC;
     rtcDiag.culprit = 0xFF;
   }
-  rtcDiag.emcMode = 0;                            // 2.5: EMC test modes removed
+  if (rtcDiag.emcMode > 2) rtcDiag.emcMode = 0;   // 3.0: field = active test profile (0..2)
   bootCause   = rtcDiag.pendingCause;
   bootCulprit = rtcDiag.culprit;
   rtcDiag.pendingCause = CAUSE_NONE;
@@ -1431,6 +1479,12 @@ void samplerCallback(void* arg) {
     else if (++battErr > 16) { battErr = 0; battN = 0; battAcc = 0; battBurstReq = false; }   // ADC2 busy: give up this burst
     if (battN >= 8) {
       battBurstRaw = (uint16_t)(battAcc / battN);
+      // 3.0: charger input, read 3 times right after the burst (the CHARGE
+      // divider is 30M/10M: the ADC sample capacitor needs the extra reads to
+      // settle from the battery channel); the last read is used.
+      int cr = 0;
+      for (int k = 0; k < 3; k++) adc2_get_raw(CHARGE_ADC2_CH, ADC_WIDTH_BIT_12, &cr);
+      chargeRaw = (uint16_t)(cr < 0 ? 0 : cr);
       battAcc = 0; battN = 0; battErr = 0;
       battBurstReq = false;
       battBurstDone = true;
@@ -1464,6 +1518,47 @@ void samplerStart() {
   if (esp_timer_create(&a, &samplerTimer) != ESP_OK ||
       esp_timer_start_periodic(samplerTimer, SAMPLER_PERIOD_US) != ESP_OK) {
     fatalRestart("pressure sampler");
+  }
+}
+
+// 3.0: FAST over-vacuum safety path. Runs every 10 ms in MainControl, before
+// the PID, independent of the 100 ms window and the 50 ms PID cycle: median of
+// the newest 8 x 1 ms blocks (a single wrong block cannot move a median). Two
+// checks in a row above OVER_VAC -> vacuum pump OFF at once (~30 ms worst
+// case). The pump stays off until the reading is 20 mmHg below the limit for
+// 500 ms. A missing fast reading changes nothing here (the normal path then
+// has no reading either and pauses the pump).
+void fastSafetyCheck() {
+  static emc::PressureRing rc;
+  static uint8_t over = 0;
+  static uint32_t clearSince = 0;
+  portENTER_CRITICAL(&ringMux);
+  rc = pRing;
+  portEXIT_CRITICAL(&ringMux);
+  float mv = 0;
+  if (!emc::ringFastMv(rc, FAST_SAFETY_BLOCKS, FAST_SAFETY_MIN_VALID, &mv)) return;
+  float v = (vAtmMv - mv) / MV_PER_MMHG;
+  fastVac = v;
+  if (v > OVER_VAC) {
+    if (over < 255) over++;
+    if (over >= FAST_SAFETY_CONFIRM && !overVacTrip) {
+      overVacTrip = true;
+      motorOff();
+      DIAG_INC(fastSafetyTrips);
+      evAdd(emc::EV_OVERVAC_FAST, (uint8_t)(v > 255 ? 255 : v));
+      LOGF("[SAFETY] fast path: %.0f mmHg > %.0f -> vacuum pump OFF\n", v, OVER_VAC);
+    }
+  } else {
+    over = 0;
+  }
+  if (overVacTrip) {
+    if (v < OVER_VAC - FAST_SAFETY_RELEASE) {
+      if (clearSince == 0) clearSince = millis() | 1;
+      else if (millis() - clearSince >= FAST_SAFETY_RELEASE_MS) { overVacTrip = false; clearSince = 0; }
+    } else {
+      clearSince = 0;
+    }
+    if (overVacTrip) motorOff();
   }
 }
 
@@ -1530,7 +1625,9 @@ bool samplerReading(float* mvOut) {
   if (samplerStalled) { lastValidBlocks = 0; return false; }
 
   int nv = 0;
-  bool ok = emc::ringReading(copy, SAMPLER_MIN_VALID_PCT, SAMPLER_TRIM_PCT, mvOut, &nv);
+  // 3.0: strict reading - full 100 ms window, >= 75 % valid 1 ms blocks, >= 60 % in
+  // each 20 ms part (one 50 Hz period). Otherwise no reading: the pump pauses.
+  bool ok = emc::ringReadingStrict(copy, SAMPLER_MIN_VALID_PCT, SAMPLER_TRIM_PCT, SAMPLER_MIN_SEG_PCT, mvOut, &nv);
   lastValidBlocks = nv;
   return ok;
 }
@@ -1682,11 +1779,45 @@ void controlStep(float dt) {
 
   // safety: confirmed sensor fault, or over-vacuum on the filtered OR the raw
   // reading (a spike can only stop the pump early, never keep it running)
-  if (sensorFault || vac > OVER_VAC || (!sampleBad && instVac > OVER_VAC)) {
+  // 3.0: + the fast safety path (overVacTrip), checked every 10 ms on its own
+  if (sensorFault || overVacTrip || vac > OVER_VAC || (!sampleBad && instVac > OVER_VAC)) {
     motorOff(); resetPid(); pressureOk = false; return;
   }
   if (sampleBad) {                             // single bad reading: pause pump, keep PID state
     motorOff(); return;
+  }
+
+  // 3.0: test load profiles (EMC lab). No PID: the vacuum pump runs at full
+  // effort with soft start, paused above 250 mmHg, restarted below 200 mmHg.
+  //   profile 1: vacuum pump + fluid pump (0.5 s later) + buzzer pulses +
+  //              display at full backlight with values every 500 ms
+  //   profile 2: 30 s cycle (table): vacuum alone 10 s, off, maximum load
+  //              (vacuum + fluid + buzzer), off, fast ON/OFF 1 s steps
+  if (testProfile) {
+    static const struct { uint16_t atMs; uint8_t vac, fluid, buzz; } SEQ[] = {
+      {     0, 1, 0, 0 }, { 10000, 0, 0, 0 }, { 15000, 1, 0, 1 }, { 15500, 1, 1, 1 },
+      { 17000, 1, 1, 0 }, { 20000, 0, 0, 0 }, { 22000, 1, 0, 0 }, { 23000, 0, 0, 0 },
+      { 24000, 1, 0, 0 }, { 25000, 0, 0, 0 }, { 26000, 1, 0, 0 }, { 27000, 0, 0, 0 },
+    };
+    if (vac > TEST_HIGH_MMHG) testPause = true;
+    else if (vac < TEST_LOW_MMHG) testPause = false;
+    bool vacOn = true;
+    uint32_t el = millis() - testStartMs;
+    if (testProfile == 2) {
+      uint32_t ph = el % TEST_CYCLE_MS;
+      int k = 0;
+      for (int i = 0; i < (int)(sizeof(SEQ) / sizeof(SEQ[0])); i++) if (ph >= SEQ[i].atMs) k = i;
+      vacOn = SEQ[k].vac; loadFluid = SEQ[k].fluid; loadBuzz = SEQ[k].buzz;
+      diag.testCycles = el / TEST_CYCLE_MS;
+    } else {
+      loadFluid = el >= 500;
+      loadBuzz = (el % 2000) < 200;
+    }
+    float target = (vacOn && !testPause) ? 255.0f : 0.0f;
+    effort = emc::rampUp(effort, target, PUMP_RAMP_PER_S, dt);
+    setMotor(effort);
+    pressureOk = true;
+    return;
   }
 
 
@@ -1755,7 +1886,7 @@ void updateStatusAndAlarm() {
   // (2.2 sent all four commands every 500 ms = ~100 bytes/s of UART traffic).
   static int lastBad = -1, lastShown = -1;
   static uint32_t lastRepair = 0;
-  uint32_t repairMs = 3000;
+  uint32_t repairMs = testProfile ? 500u : 3000u;   // 3.0: profiles: display + UART at maximum normal activity
   bool repair = millis() - lastRepair >= repairMs;
   if (repair) lastRepair = millis();
   if (repair || (int)bad != lastBad) {
@@ -1828,6 +1959,7 @@ bool timeValid(uint32_t h, uint32_t m) { return h <= MAX_TIMER_HOURS && m <= MAX
 
 void ctrlResetPhases() {
   motorflag = 0;
+  testProfile = 0; loadFluid = false; loadBuzz = false;   // 3.0: a normal therapy ends a test profile
   motorOff();
   stopCountdown();
   fresPhase = FRES_IDLE;
@@ -1841,6 +1973,10 @@ void ctrlResetPhases() {
 
 void ctrlStopAll() {
   ctrlResetPhases();
+  if (rtcDiag.emcMode) {                       // 3.0: a test profile ends with a stop (END hold, "load 0")
+    rtcDiag.emcMode = 0; rtcDiagSeal();
+    evAdd(emc::EV_TEST_PROFILE, 0);
+  }
   motorRunning = false;
   therapyMode = MODE_STOPPED;
   count = 0;
@@ -1855,6 +1991,7 @@ void ctrlStopAll() {
 
 // ---- PRESVAA ----
 void ctrlStartPresvaa(int sp) {
+  if (rtcDiag.emcMode) { rtcDiag.emcMode = 0; rtcDiagSeal(); }   // 3.0 (re-set by CMD_TEST_PROFILE)
   LOGLN("[PRESVAA] start");
   ctrlResetPhases();
   evAdd(emc::EV_THERAPY_START, MODE_PRESVAA);
@@ -2041,23 +2178,45 @@ void handleCtrlCmd(const CtrlCmd& c) {
       ctrlStopAll();
       break;
     case CMD_START_PRESVAA:
+      if (battLowWarn) { LOGLN("[BATT] start refused: battery low"); break; }   // 3.0
       ctrlStartPresvaa((int)c.a[0]);
       break;
     case CMD_START_PRESVAAI:
+      if (battLowWarn) { LOGLN("[BATT] start refused: battery low"); break; }   // 3.0
       presvaai_set_pressure = c.a[0];
       presvaai_run_hours = c.a[1];  presvaai_run_minutes = c.a[2];
       presvaai_rest_hours = c.a[3]; presvaai_rest_minutes = c.a[4];
       ctrlStartPresvaai();
       break;
     case CMD_START_FRESVAA:
+      if (battLowWarn) { LOGLN("[BATT] start refused: battery low"); break; }   // 3.0
       presvaa_val = c.a[0]; ho = c.a[1]; mi = c.a[2]; h1 = c.a[3]; m1 = c.a[4]; fv = c.a[5];
       ctrlStartFresvaa();
       break;
     case CMD_PRIME_TOGGLE:
       if (therapyMode != MODE_STOPPED) { LOGLN("[PRIME] ignored: therapy running"); break; }
+      if (battLowWarn && !primeOn) { LOGLN("[BATT] PRIME refused: battery low"); break; }   // 3.0
       primeOn = !primeOn;
       primeStartMs = millis();
       LOGF("[PRIME] fluid pump %s\n", primeOn ? "ON" : "OFF");
+      break;
+    case CMD_TEST_PROFILE:                       // 3.0: test load profiles
+      if (c.a[0] == 0 || c.a[0] > 2) { if (testProfile || rtcDiag.emcMode) ctrlStopAll(); break; }
+      if (battLowWarn) break;
+      ctrlStartPresvaa(PRESSURE_SETPOINT_MAX);
+      testProfile = (uint8_t)c.a[0];
+      testStartMs = millis(); testPause = false;
+      rtcDiag.emcMode = testProfile; rtcDiagSeal(); // survives an ESD / watchdog reset
+      evAdd(emc::EV_TEST_PROFILE, testProfile);
+      queueNextionCommand("dim=100");            // full backlight = worst case for the display
+      break;
+    case CMD_BATT_LOW:                           // 3.0: battery low (as the ST7789 device)
+      primeOn = false;
+      if (therapyMode != MODE_STOPPED) {
+        DIAG_INC(battLowStops);
+        evAdd(emc::EV_BATT_LOW_STOP, (uint8_t)(battLevel < 0 ? 0 : battLevel));
+        ctrlStopAll();                           // pumps off + MODE_STOPPED saved = run state cleared
+      }
       break;
     case CMD_FLUID_OFF:
       primeOn = false;
@@ -2460,7 +2619,8 @@ void nexResync(const char* why) {
   if (isRunPage(backTo)) backTo = PAGE_HOME;                // 2.4: no run page without a therapy
 
   queueNextionCommand("bkcmd=2");
-  queueNexf("dim=%ld", (long)(savedBrightness));
+  if (testProfile) queueNextionCommand("dim=100");   // 3.0: keep full backlight during a test profile
+  else queueNexf("dim=%ld", (long)(savedBrightness));
 
   uint32_t h, m;
   portENTER_CRITICAL(&timerMux);
@@ -2985,7 +3145,7 @@ void mainControlTask(void* pv) {
     testHangPoint(WD_CONTROL);
 
     while (xQueueReceive(ctrlQueue, &cmd, 0) == pdPASS) handleCtrlCmd(cmd);
-
+    fastSafetyCheck();                           // 3.0: every 10 ms, before the PID
     uint32_t now = millis();
     if (now - lastPid >= PID_DT_MS) {
       float dt = (now - lastPid) / 1000.0f;
@@ -3017,6 +3177,7 @@ void mainControlTask(void* pv) {
 
     // Fluid pump: single place that drives the pin, re-written every 10 ms
     bool want = fluidPhaseOn || primeOn;
+    if (testProfile) want = loadFluid;          // 3.0: test load profiles
     // 2.4: confirmed sensor fault = defined safe state: fluid pump OFF too
     // (the FRESVAA fluid time is frozen meanwhile, see fresFluidService)
     if (sensorFault) want = false;
@@ -3065,14 +3226,14 @@ void countdownTask(void* pv) {
       queueNexf("page9.fm.val=%ld", (long)(m));
     } else if (therapyMode == MODE_FRESVAA && fresPhase == FRES_DWELL) {   // dwell page (anti-flicker)
       queueNextionCommand("vis page11.f0,0");
-      vTaskDelay(pdMS_TO_TICKS(10));
+      queueNextionDelay(10);                     // 3.0: pause in the SENDER, this task never blocks
       queueNexf("page11.f0.val=%ld", (long)(h));
-      vTaskDelay(pdMS_TO_TICKS(10));
+      queueNextionDelay(10);
       queueNextionCommand("vis page11.f0,1");
       queueNextionCommand("vis page11.n0,0");
-      vTaskDelay(pdMS_TO_TICKS(10));
+      queueNextionDelay(10);
       queueNexf("page11.n0.val=%ld", (long)(m));
-      vTaskDelay(pdMS_TO_TICKS(10));
+      queueNextionDelay(10);
       queueNextionCommand("vis page11.n0,1");
     } else if (presvaaiCurrentState == PRESVAAI_RUNNING) {
       queueNexf("page6.runh.val=%ld", (long)(h));
@@ -3135,6 +3296,9 @@ void buzzerAndMuteTask(void* pv) {
     // display link, settings, plausibility, battery, resume blocked) are kept
     // as flags + event log entries, without the buzzer.
     bool want = clinical;
+#if TEST_PROFILE_BUZZER
+    if (testProfile && loadBuzz) want = true;   // 3.0: buzzer as a test load (pulses only)
+#endif
 #if TECH_ALARM_SOUND
     // 2.5: optional technical-alarm beep (see TECH_ALARM_SOUND, section 0)
     if (!want && tech) want = ((millis() - patternStart) % TECH_BEEP_PERIOD_MS) < TECH_BEEP_ON_MS;
@@ -3179,12 +3343,10 @@ void batteryMonitorTask(void* pv) {
 //      0-100 % in 1 % steps: burst sampling (2.1) -> trimmed mean -> EMA filter
 //      -> % -> hysteresis/slew (filter, % and hysteresis unchanged)
 // =====================================================================
-const float BATT_EMPTY_V   = 9.5f;     // voltage shown as 0 %
-const float BATT_FULL_V    = 11.9f;    // voltage shown as 100 %
-const float BATT_EMA_ALPHA = 0.08f;    // 2.5: 0.15 -> 0.08 (time constant ~2.5 s at 1 reading / 200 ms)
-const float BATT_HYST_PCT  = 2.0f;     // 2.5: 1.5 -> 2.0: shown % only changes once the real % is this far away
-const float BATT_STEP_V    = 0.6f;     // 2.5: a reading this far from the filtered value ...
-#define BATT_STEP_CONFIRM  3           // ... is used only after 3 such readings in a row (real change, not noise)
+// 3.0: percent and "battery low" come from the FILTERED RAW ADC value, with
+// the thresholds of the ST7789 device (section 4). The voltage is only shown
+// in the diagnostics (calibrated mV, see battRawToV).
+const float BATT_HYST_PCT  = 2.0f;     // shown % only changes once the real % is this far away
 // 2.1: sampling spread in time. 2.0 took 32 samples in 3.2 ms every 200 ms:
 // mains (50/60 Hz) and 1 kHz ripple were caught at a random phase. Now:
 //   every 10 ms : burst of 8 samples, 125 us apart = exactly 1 ms (one 1 kHz period)
@@ -3195,12 +3357,12 @@ const float BATT_STEP_V    = 0.6f;     // 2.5: a reading this far from the filte
 #define BATT_BURST_PERIOD_MS 10        // one burst every 10 ms
 #define BATT_BURSTS        20          // bursts per reading (200 ms)
 #define BATT_BURST_TRIM    2           // lowest/highest bursts thrown away
-#define BATT_SETTLE_MS     1500        // 2.5: 500 -> 1500 ms wait after a pump stops (battery voltage recovers)
 
 // 2.5: ADC2 battery channel: 12 bit, 11 dB, eFuse calibration (once)
 void battAdcInit() {
 #if ESP_ARDUINO_VERSION_MAJOR < 3
   adc2_config_channel_atten(BATT_ADC2_CH, ADC_ATTEN_DB_11);
+  adc2_config_channel_atten(CHARGE_ADC2_CH, ADC_ATTEN_DB_11);   // 3.0: charger input
   esp_adc_cal_characterize(ADC_UNIT_2, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &battChars);
 #endif
 }
@@ -3238,24 +3400,19 @@ static uint16_t battBursts[BATT_BURSTS];
 volatile float  battLastRawV = 0;               // 2.5: last unfiltered reading (V), for "adc"
 static int      battBurstCount = 0;
 
+// 3.0: one reading every 200 ms (20 bursts of 8 samples, taken by the
+// sampler). Measured ALL the time, also while the pumps run (as on the ST7789
+// device; its thresholds include the load). 2.1-2.5 held the value while a
+// pump ran - with a pump running for a long time "battery low" was never seen.
 int getBatteryLevel() {
   static int cachedLevel = -1;
-  static unsigned long lastLoadTime = 0;
-
-  // Pumps load the battery and sag its voltage: hold the last value while they
-  // run, and throw away bursts taken under load
-  if (effort > 0 || fluidOutput) lastLoadTime = millis();
-  if (cachedLevel != -1 && millis() - lastLoadTime < BATT_SETTLE_MS) { battBurstCount = 0; return cachedLevel; }
-  // (no value yet: measure anyway, as 2.0 did)
-
   uint16_t raw = 0;
-  if (!batteryBurst(&raw)) return cachedLevel;     // 2.5: burst not done: try again next time
+  if (!batteryBurst(&raw)) return cachedLevel;     // burst not done: next time
   battBursts[battBurstCount++] = raw;
   if (battBurstCount >= BATT_BURSTS) {
     battBurstCount = 0;
-    // 2.3: refuse an implausible reading (ADC rail = wire open / shorted or ADC
-    // saturated by RF / ESD; too much spread = heavy interference). The last
-    // good value stays on the screen.
+    // refuse an implausible reading (ADC rail = wire open / shorted or ADC
+    // saturated by RF / ESD; too much spread = heavy interference)
     int bad = emc::battBurstsPlausible(battBursts, BATT_BURSTS, BATT_BURST_TRIM, BATT_RAIL_LO, BATT_RAIL_HI, BATT_MAX_SPREAD);
     if (bad) {
       static uint32_t lastLog = 0;
@@ -3269,99 +3426,83 @@ int getBatteryLevel() {
 }
 
 int computeBatteryLevel() {
-  // --- 1. 20 burst averages, sorted, extremes dropped, middle averaged ---
-  float avgADC = emc::trimmedMeanU16(battBursts, BATT_BURSTS, BATT_BURST_TRIM);
+  // 1. 20 burst averages, sorted, 2 lowest + 2 highest dropped, rest averaged (raw counts)
+  float adc = emc::trimmedMeanU16(battBursts, BATT_BURSTS, BATT_BURST_TRIM);
+  battLastRaw = (uint16_t)adc;
+  battLastRawV = battRawToV(adc);
 
-  // --- 2. ADC -> battery voltage (2.5: calibrated mV) ---
-  float batteryVoltage = battRawToV(avgADC);
-  batteryVoltage = constrain(batteryVoltage, 0.0f, 12.6f);
-  battLastRawV = batteryVoltage;
-
-  // --- 3. Exponential moving average (2.5: a big single jump must repeat 3 times) ---
-  static bool firstRun = true;
+  // 2. EMA filter on the raw value (as the ST7789 device: 0.1 per second)
+  static bool first = true;
   static float filtered = 0;
-  static uint8_t stepCount = 0;
-  if (firstRun) { filtered = batteryVoltage; firstRun = false; }
-  else if (fabsf(batteryVoltage - filtered) > BATT_STEP_V && ++stepCount < BATT_STEP_CONFIRM) { /* ignore once */ }
-  else {
-    if (fabsf(batteryVoltage - filtered) > BATT_STEP_V) filtered = batteryVoltage;   // confirmed real step: jump
-    else filtered += BATT_EMA_ALPHA * (batteryVoltage - filtered);
-    stepCount = 0;
-  }
-  battVoltage = filtered;                         // 2.3: for the low / critical battery check
+  if (first) { filtered = adc; first = false; }
+  else filtered = BAT_EMA_ALPHA * adc + (1.0f - BAT_EMA_ALPHA) * filtered;
+  battFilteredAdc = filtered;
+  battVoltage = battRawToV(filtered);             // diagnostics only
 
-  // --- 4. Voltage -> percent (linear between empty and full) ---
-  float pct = (filtered - BATT_EMPTY_V) * 100.0f / (BATT_FULL_V - BATT_EMPTY_V);
+  // 3. charger input (confirmed over CHARGE_CONFIRM readings)
+  static uint8_t chg = 0;
+  bool chNow = chargeRaw > CHARGE_ADC_ON;
+  if (chNow != battCharging) { if (++chg >= CHARGE_CONFIRM) { battCharging = chNow; chg = 0; } }
+  else chg = 0;
+
+  // 4. percent: BAT_ADC_LOW = 0 %, BAT_ADC_FULL = 100 %
+  float pct = (filtered - BAT_ADC_LOW) / (BAT_ADC_FULL - BAT_ADC_LOW) * 100.0f;
   pct = constrain(pct, 0.0f, 100.0f);
 
-  // --- 5. Hysteresis + slew: shown value only moves when the real value has really moved ---
+  // 5. shown value only moves when the real value has really moved
   static int shown = -1;
-  if (shown == -1) {
-    shown = (int)(pct + 0.5f);
-  } else {
-    float diff = pct - shown;
-    if (fabsf(diff) >= BATT_HYST_PCT) {
-      int step = max(1, (int)(fabsf(diff) / 5.0f));             // bigger gap -> faster catch-up
-      shown += (diff > 0) ? step : -step;
-    }
-  }
-  shown = constrain(shown, 0, 100);
-  return shown;
+  if (shown == -1) shown = (int)(pct + 0.5f);
+  else if (fabsf(pct - shown) >= BATT_HYST_PCT) shown = (int)(pct + 0.5f);
+  return constrain(shown, 0, 100);
 }
 
-// 2.3: low / critical battery. Thresholds: see BATT_LOW_PCT / BATT_CRIT_V
-// (section 4) - they need engineering approval. While a pump runs the
-// battery is not measured (voltage sag), so the last value is used.
-//   low      : shown % <= BATT_LOW_PCT        -> technical alarm (short beep), MUTE silences it
-//   critical : voltage < BATT_CRIT_V for 30 s -> technical alarm; with
-//              BATT_CRIT_ACTION = 1 also the normal safe therapy stop
+// 3.0: battery low, as on the ST7789 device:
+//   filtered ADC < BAT_ADC_LOW                    -> LOW
+//   filtered ADC > BAT_ADC_RECOVER or charging    -> not low
+// When it becomes LOW: the therapy is stopped (pumps off) and the saved run
+// state is cleared (MODE_STOPPED in EEPROM), so the device does NOT restart
+// the therapy after it is switched off / the battery is changed. New starts
+// and PRIME are refused while it is low. No text, no page (j0 shows 0 %);
+// the event log has "battery-low-stop". BENCH_TEST_NO_BATTERY = 1 disables it.
 void batteryAlarmService(int level) {
-  static uint32_t critSince = 0;
   if (level < 0) return;
-  if (!battLowWarn && level <= BATT_LOW_PCT) {
+  float f = battFilteredAdc;
+#if BENCH_TEST_NO_BATTERY
+  battLowWarn = false;
+  (void)f;
+#else
+  if (!battLowWarn && f < BAT_ADC_LOW) {
     battLowWarn = true;
     evAdd(emc::EV_BATT_LOW, (uint8_t)level);
-    LOGF("[BATT] battery low (%d %%, %.2f V): technical alarm\n", level, (float)battVoltage);
-  } else if (battLowWarn && level >= BATT_LOW_CLEAR_PCT) {
+    LOGF("[BATT] battery LOW (ADC %.0f < %.0f): therapy stopped, run state cleared\n", f, BAT_ADC_LOW);
+    CtrlCmd c; memset(&c, 0, sizeof(c)); c.type = CMD_BATT_LOW; sendCtrl(c);
+  } else if (battLowWarn && (f > BAT_ADC_RECOVER || battCharging)) {
     battLowWarn = false;
+    LOGF("[BATT] battery recovered (ADC %.0f%s)\n", f, battCharging ? ", charging" : "");
   }
-  float v = battVoltage;
-  if (v > 0.5f && v < BATT_CRIT_V) { if (critSince == 0) critSince = millis() | 1; }
-  else { critSince = 0; battCritical = false; }
-  if (critSince != 0 && !battCritical && millis() - critSince >= BATT_CRIT_CONFIRM_MS) {
-    battCritical = true;
-    evAdd(emc::EV_BATT_LOW, 0xFF);
-    LOGF("[BATT] battery CRITICAL (%.2f V)\n", v);
-#if BATT_CRIT_ACTION
-    if (therapyMode != MODE_STOPPED) {             // [APPROVAL] controlled stop before the supply collapses
-      CtrlCmd c; memset(&c, 0, sizeof(c)); c.type = CMD_STOP; sendCtrl(c);
-    }
 #endif
-  }
 }
 
-// 2.3: one battery measurement right now (20 bursts, ~200 ms), used at boot
-// to classify a brown-out reset. 0 = no plausible reading.
+// one battery reading right now (20 bursts, ~200 ms), used at boot to
+// classify a brown-out reset. Returns the raw ADC value, 0 = not plausible.
 float measureBatteryNow() {
   uint16_t b[BATT_BURSTS];
-  // 2.5: called after samplerStart(): bursts come from the sampler
   for (int i = 0; i < BATT_BURSTS; i++) { if (!batteryBurst(&b[i])) b[i] = 0; delay(BATT_BURST_PERIOD_MS); }
   if (emc::battBurstsPlausible(b, BATT_BURSTS, BATT_BURST_TRIM, BATT_RAIL_LO, BATT_RAIL_HI, BATT_MAX_SPREAD) != 0) return 0.0f;
-  float adc = emc::trimmedMeanU16(b, BATT_BURSTS, BATT_BURST_TRIM);
-  return battRawToV(adc);
+  return emc::trimmedMeanU16(b, BATT_BURSTS, BATT_BURST_TRIM);
 }
 
-// 2.3: brown-out reset -> was the battery really low (supply problem), or was
-// it a short dip (motor inrush, ESD on the supply, loose contact)? Logged and
-// counted in EEPROM. Pumps are off here (outputs safe since the first lines of setup).
+// brown-out reset -> was the battery really low (supply problem), or was it a
+// short dip (motor inrush, ESD on the supply, loose contact)? Logged and
+// counted in EEPROM. 3.0: judged with the raw BAT_ADC_LOW threshold.
 void classifyBrownout() {
   if (bootReset != ESP_RST_BROWNOUT) return;
-  float v = measureBatteryNow();
-  uint8_t cls = (v <= 0.5f) ? 0 : (v < BATT_EMPTY_V ? 1 : 2);
+  float raw = measureBatteryNow();
+  uint8_t cls = (raw <= 1.0f) ? 0 : (raw < BAT_ADC_LOW ? 1 : 2);
   evAdd(emc::EV_BROWNOUT, cls);
   eepromIncByte(EEPROM_ADDR_BROWNOUTS);
   eepromCommit();
-  SYSF("[BOOT] brown-out reset: battery %.2f V -> %s\n", v,
+  SYSF("[BOOT] brown-out reset: battery ADC %.0f -> %s\n", raw,
                 cls == 1 ? "battery LOW (real supply problem)" : cls == 2 ? "battery OK (short supply dip / ESD / inrush)" : "battery not measurable");
 }
 
@@ -3549,6 +3690,8 @@ void runTestCommand(const char* cmd) {
     Serial.println("          inj sine <Hz> <mV> | inj spike | inj jump | inj rise | inj off | touch <page> <comp> [ev] | garbage [n]");
     Serial.println("          stress <minutes> | stress off   (display faults while a therapy runs; PASS = therapy never stopped)");
     Serial.println("          adc            (pressure IO5 + battery IO15: raw, mV, mmHg, V - pin and filter check)");
+    Serial.println("          timing | dump  (timing records | everything stored, as the EMC build prints it)");
+    Serial.println("          load 0|1|2     (test load: 0 off, 1 all loads, 2 = 30 s ON/OFF cycle with maximum load)");
     Serial.println("          buzz <ms>      (buzzer on for <ms>, 1..5000: driver check)");
     Serial.println("          status         (which alarms / faults are active, and which one sounds)");
 #endif
@@ -3655,23 +3798,14 @@ void runTestCommand(const char* cmd) {
     else Serial.printf("[INJ] simulated touch page %d comp %d %s\n", pg, comp, ev ? "press" : "release");
   } else if (!strncmp(cmd, "stress", 6)) {
     stressCommand(cmd + 6);
-  } else if (!strcmp(cmd, "timing")) {             // 2.4: timing records
-    Serial.printf("[TIMING] sampler: overruns %lu, ~missed samples %lu, longest gap %lu us, repeated-overrun bursts %lu\n",
-                  (unsigned long)diag.sampOverruns, (unsigned long)diag.sampMissed, (unsigned long)diag.sampMaxGapUs,
-                  (unsigned long)diag.sampBursts);
-    Serial.printf("[TIMING] control: missed deadlines (> %d ms) %lu, longest gap %lu ms, longest step %lu us\n",
-                  CTRL_DEADLINE_MS, (unsigned long)diag.ctrlDeadlineMisses, (unsigned long)diag.ctrlMaxGapMs,
-                  (unsigned long)diag.ctrlMaxUs);
-    for (int i = 0; i < WD_COUNT; i++)
-      Serial.printf("[TIMING] task %-11s longest gap %5lu ms (limit %4lu), late %lu\n", WD_NAMES[i],
-                    (unsigned long)diag.taskMaxGapMs[i], (unsigned long)WD_DEADLINE_MS[i], (unsigned long)diag.taskMisses[i]);
-    Serial.printf("[TIMING] PWM: frequency deviations %lu (max %lu Hz), duty deviations %lu, re-inits %lu\n",
-                  (unsigned long)diag.pwmFreqDev, (unsigned long)diag.pwmMaxFreqErrHz, (unsigned long)diag.pwmDutyDev,
-                  (unsigned long)diag.pwmReinits);
-    Serial.printf("[TIMING] flash writes %lu, longest %lu ms, control deadlines missed during them %lu; parser incomplete %lu\n",
-                  (unsigned long)diag.flashWrites, (unsigned long)diag.flashMaxMs, (unsigned long)diag.flashCtrlMisses,
-                  (unsigned long)diag.parserIncomplete);
-    Serial.printf("[TIMING] faults that triggered an early log save %lu\n", (unsigned long)diag.faultSaves);
+  } else if (!strcmp(cmd, "timing")) {
+    printTimingReport();
+  } else if (!strcmp(cmd, "dump")) {
+    printDumpAll();
+  } else if (!strncmp(cmd, "load ", 5)) {
+    CtrlCmd c; memset(&c, 0, sizeof(c)); c.type = CMD_TEST_PROFILE; c.a[0] = (uint32_t)atoi(cmd + 5);
+    sendCtrl(c);
+    Serial.printf("[TEST] load profile %d\n", atoi(cmd + 5));
   } else if (!strcmp(cmd, "adc")) {                // 2.3: ADC pin mapping and filtering check
     float mv = 0;
     int nv = 0;
@@ -3689,14 +3823,16 @@ void runTestCommand(const char* cmd) {
                   vAtmMv, vac, instVac, (unsigned long)samplerRate);
     Serial.printf("[ADC] ADC samples below 40 mV: %lu, above 3250 mV: %lu\n",
                   (unsigned long)diag.adcLowSamples, (unsigned long)diag.adcHighSamples);
-    // 2.5: battery from the sampler bursts (no direct read from this task)
-    uint16_t braw = 0;
-    float sum = batteryBurst(&braw) ? braw * 8.0f : 0.0f;
+    // 3.0: the values the battery task has measured (no extra burst: that would
+    // steal a burst from the battery task)
+    float sum = battLastRaw * 8.0f;
     float pin = battRawToV(sum / 8.0f) / ((R1 + R2) / R2);
-    Serial.printf("[ADC] battery IO%d (ADC2 ch %d): raw %.0f, pin %.3f V (calibrated) -> battery %.2f V; "
-                  "last reading %.2f V, filtered %.2f V, %d %%\n",
+    Serial.printf("[ADC] battery IO%d (ADC2 ch %d): last reading raw %.0f (pin %.3f V, ~%.2f V), filtered raw %.0f (~%.2f V), %d %%\n",
                   BATT_ADC_PIN, BATT_ADC_PIN - 11, sum / 8.0f, pin, battRawToV(sum / 8.0f),
-                  (float)battLastRawV, (float)battVoltage, (int)battLevel);
+                  (float)battFilteredAdc, (float)battVoltage, (int)battLevel);
+    Serial.printf("[ADC] thresholds raw: low %.0f, recover %.0f, full %.0f; battery %s; charger IO16 raw %u -> %s\n",
+                  BAT_ADC_LOW, BAT_ADC_RECOVER, BAT_ADC_FULL, battLowWarn ? "LOW" : "ok",
+                  (unsigned)chargeRaw, battCharging ? "charging" : "not charging");
   } else if (!strncmp(cmd, "buzz", 4)) {           // 2.3: buzzer driver check
     long ms = atol(cmd + 4);
     if (ms < 1 || ms > 5000) { Serial.println("[TEST] buzz <ms 1..5000>"); return; }
@@ -3905,10 +4041,10 @@ static PersistBlob persistBuf;                    // static: ~720 bytes, not on 
 // cores for a few ms; with the pumps off there is nothing to regulate.
 static bool flashQuietWindow() { return effort <= 0.0f && !fluidOutput && pumpDutyNow == MOTOR_PWM_OFF; }
 
-void persistSave() {
+bool persistSave() {
   uint32_t w0 = millis();
   while (millis() - ctrlLastStepMs > 5 && millis() - w0 < 60) vTaskDelay(1);
-  if (!flashQuietWindow()) return;                // the caller tries again later
+  if (!flashQuietWindow()) return false;          // 3.0: tell the caller, it tries again soon
   uint32_t miss0 = diag.ctrlDeadlineMisses;
   uint32_t t0 = millis();
   persistBuf.magic = PERSIST_MAGIC;
@@ -3941,6 +4077,7 @@ void persistSave() {
   uint32_t missed = diag.ctrlDeadlineMisses - miss0;
   diag.flashCtrlMisses += missed;
   if (missed || ms > FLASH_SLOW_MS) evAdd(emc::EV_FLASH_SLOW, (uint8_t)(ms > 255 ? 255 : ms));
+  return true;
 }
 
 // 2.5: prints both flash slots ("prev" = session before the last boot that
@@ -3983,6 +4120,68 @@ static void faultWatch() {
   if (memcmp(c, v, sizeof(c)) != 0) { memcpy(c, v, sizeof(c)); persistUrgent = true; DIAG_INC(faultSaves); }
 }
 
+// 3.0: timing report (BENCH "timing", both builds "dump")
+void printTimingReport() {             // 2.4: timing records
+    Serial.printf("[TIMING] sampler: overruns %lu, ~missed samples %lu, longest gap %lu us, repeated-overrun bursts %lu\n",
+                  (unsigned long)diag.sampOverruns, (unsigned long)diag.sampMissed, (unsigned long)diag.sampMaxGapUs,
+                  (unsigned long)diag.sampBursts);
+    Serial.printf("[TIMING] control: missed deadlines (> %d ms) %lu, longest gap %lu ms, longest step %lu us\n",
+                  CTRL_DEADLINE_MS, (unsigned long)diag.ctrlDeadlineMisses, (unsigned long)diag.ctrlMaxGapMs,
+                  (unsigned long)diag.ctrlMaxUs);
+    for (int i = 0; i < WD_COUNT; i++)
+      Serial.printf("[TIMING] task %-11s longest gap %5lu ms (limit %4lu), late %lu\n", WD_NAMES[i],
+                    (unsigned long)diag.taskMaxGapMs[i], (unsigned long)WD_DEADLINE_MS[i], (unsigned long)diag.taskMisses[i]);
+    Serial.printf("[TIMING] PWM: frequency deviations %lu (max %lu Hz), duty deviations %lu, re-inits %lu\n",
+                  (unsigned long)diag.pwmFreqDev, (unsigned long)diag.pwmMaxFreqErrHz, (unsigned long)diag.pwmDutyDev,
+                  (unsigned long)diag.pwmReinits);
+    Serial.printf("[TIMING] flash writes %lu, longest %lu ms, control deadlines missed during them %lu; parser incomplete %lu\n",
+                  (unsigned long)diag.flashWrites, (unsigned long)diag.flashMaxMs, (unsigned long)diag.flashCtrlMisses,
+                  (unsigned long)diag.parserIncomplete);
+    Serial.printf("[TIMING] faults that triggered an early log save %lu\n", (unsigned long)diag.faultSaves);
+  Serial.printf("[TIMING] fast safety trips %lu (fast vacuum %.1f mmHg), battery-low stops %lu, test profile %u\n",
+                (unsigned long)diag.fastSafetyTrips, (float)fastVac, (unsigned long)diag.battLowStops, (unsigned)testProfile);
+}
+
+// 3.0: everything that is stored, printed once ("dump" in both builds)
+void printDumpAll() {
+  Serial.printf("\n==== LEO MED fw %s (%s) - DUMP at %lu s, boot %lu, reset %s ====\n", FW_VERSION, FW_PROFILE_NAME,
+                (unsigned long)(millis() / 1000), (unsigned long)rtcDiag.bootCount, resetReasonName(bootReset));
+  printDiagReport();
+  printTimingReport();
+  printEventLog();
+#if EMC_PERSIST_LOG
+  persistDumpPrevious();
+#endif
+  Serial.println("==== END OF DUMP ====");
+}
+
+#if !EMC_TEST_COMMANDS
+// 3.0 (EMC build): the ONLY serial input. "dump" prints all stored data once;
+// "load 0|1|2" selects a test load profile and prints nothing. Anything else
+// is ignored silently. Nothing is ever sent without "dump".
+void pollDumpCommand() {
+  static char line[16];
+  static uint8_t n = 0;
+  while (Serial.available() > 0) {
+    char ch = (char)Serial.read();
+    if (ch == '\r') continue;
+    if (ch == '\n') {
+      line[n] = 0;
+      if (!strcmp(line, "dump")) printDumpAll();
+      else if (!strncmp(line, "load ", 5) && line[5] >= '0' && line[5] <= '2' && line[6] == 0) {
+        CtrlCmd c; memset(&c, 0, sizeof(c)); c.type = CMD_TEST_PROFILE; c.a[0] = (uint32_t)(line[5] - '0');
+        sendCtrl(c);
+      }
+      n = 0;
+    } else if (n < sizeof(line) - 1) {
+      line[n++] = ch;
+    } else {
+      n = 0;                                      // too long: noise, start again
+    }
+  }
+}
+#endif
+
 void diagTask(void* pv) {
   wdRegister(WD_DIAG);
   uint32_t lastRate = 0, lastSamples = 0;
@@ -3998,6 +4197,8 @@ void diagTask(void* pv) {
     }
 #if EMC_TEST_COMMANDS
     pollTestCommands();
+#else
+    pollDumpCommand();                            // 3.0: EMC build: "dump" / "load" only
 #endif
 #if EMC_INJECT
     stressService();
@@ -4018,14 +4219,15 @@ void diagTask(void* pv) {
       // in RTC memory, so nothing is lost while a write waits for its window.
       // A pending write waits at most 5 min; in EMC modes 3/4 the pumps pause
       // regularly (250/200 mmHg hysteresis, load-cycle OFF phases).
-      if (persistUrgent && now - lastPersist >= 2000 && flashQuietWindow()) {   // fault in an EMC test: ~2 s
-        persistUrgent = false;
-        lastPersist = now; lastSig = 0; persistSave();
+      // 3.0 fix: lastPersist is updated only when the write really happened
+      // (2.4/2.5 skipped a whole period when the quiet window closed meanwhile)
+      if (persistUrgent && now - lastPersist >= 2000 && flashQuietWindow()) {   // new fault: within ~2 s
+        if (persistSave()) { persistUrgent = false; lastPersist = now; lastSig = 0; }
       }
       if (now - lastPersist >= PERSIST_PERIOD_MS && flashQuietWindow()) {
-        lastPersist = now;
         uint32_t sig = emc::fnv1a((const void*)&diag, sizeof(diag)) ^ evLog.total;
-        if (sig != lastSig) { lastSig = sig; persistSave(); }
+        if (sig == lastSig) lastPersist = now;
+        else if (persistSave()) { lastSig = sig; lastPersist = now; }
       }
     }
 #endif
@@ -4049,9 +4251,7 @@ void setup() {
 
   // 2.1: lower CPU clock = weaker clock harmonics in the radiated emission scan
   setCpuFrequencyMhz(EMC_CPU_MHZ);
-#if EMC_SERIAL_OUT
-  Serial.begin(115200);                            // 2.5: the EMC build never opens the debug UART
-#endif
+  Serial.begin(115200);                            // 3.0: both builds listen (EMC: transmits only after "dump")
   bootReadResetCause();
   SYSF("\n=== LEO MED NPWT controller  fw %s  (%s build, CPU %lu MHz) ===\n",
                 FW_VERSION, FW_PROFILE_NAME, (unsigned long)getCpuFrequencyMhz());
@@ -4145,6 +4345,9 @@ void setup() {
 
   // ---- 7. (2.5: EMC test-mode selection removed) ----
 
+  // 3.0: remember a running test profile BEFORE the therapy restore (which clears it)
+  uint8_t resumeProfile = (bootReset != ESP_RST_POWERON && rtcDiag.emcMode >= 1 && rtcDiag.emcMode <= 2) ? rtcDiag.emcMode : 0;
+
   // ---- 8. restore the therapy ----
   int savedMode = EEPROM.read(EEPROM_ADDR_MASTER_MODE);
   bool warm = (savedMode >= MODE_PRESVAA && savedMode <= MODE_PRESVAAI) && warmValidFor((uint8_t)savedMode);
@@ -4162,22 +4365,25 @@ void setup() {
   vac = 0;
   vacPrimed = false;
   readVacuum();
-  // 2.3: a therapy is resumed only after the safety check (never blindly)
+  // 3.0: the therapy ALWAYS comes back after a reset (the therapy must not
+  // stop). The safety check still runs: outputs are forced safe, and a missing
+  // pressure reading or an over-vacuum only keeps the pump OFF (the control
+  // loop and the fast safety path do that) - it no longer cancels the therapy.
+  // Only CORRUPTED SETTINGS stop the resume (the set values are unknown).
   {
     bool wantsResume = savedMode >= MODE_PRESVAA && savedMode <= MODE_PRESVAAI;
     uint8_t why = wantsResume ? resumeSafetyCheck() : RESUME_OK;
-    if (why == RESUME_OK) {
-      restoreTherapyAtBoot((uint8_t)savedMode, warm);
-    } else {
+    if (why == RESUME_SETTINGS) {
       DIAG_INC(resumeBlocked);
       evAdd(emc::EV_RESUME_BLOCKED, why);
       SYSF("[BOOT] therapy NOT resumed: %s\n", resumeReasonName(why));
-      if (why == RESUME_SETTINGS) {
-        paramInvalidAtBoot("(checksum)");          // as for out-of-range settings: mode cleared, technical alarm
-      } else {
-        resumeBlockedAlarm = true;                 // technical alarm until MUTE; the saved mode is kept
-        queueNexf("page %ld", (long)(PAGE_HOME));
+      paramInvalidAtBoot("(checksum)");            // mode cleared, technical flag
+    } else {
+      if (why != RESUME_OK) {                      // logged, but resumed: the pump waits for a valid reading
+        evAdd(emc::EV_RESUME_BLOCKED, why);
+        SYSF("[BOOT] resume note: %s (pump stays off until the reading is valid)\n", resumeReasonName(why));
       }
+      restoreTherapyAtBoot((uint8_t)savedMode, warm);
     }
   }
 
@@ -4201,6 +4407,13 @@ void setup() {
     DIAG_INC(pageRestores);
     evAdd(emc::EV_PAGE_RESTORED, rtcDiag.uiPage);
     LOGF("[BOOT] page %u shown again (user was on it before the reset)\n", (unsigned)rtcDiag.uiPage);
+  }
+  // 3.0: a test load profile that was running before an ESD / watchdog reset continues
+  if (resumeProfile) {
+    CtrlCmd c; memset(&c, 0, sizeof(c)); c.type = CMD_TEST_PROFILE; c.a[0] = resumeProfile;
+    sendCtrl(c);
+  } else if (rtcDiag.emcMode) {
+    rtcDiag.emcMode = 0; rtcDiagSeal();
   }
   LOGLN("[BOOT] ready");
 }

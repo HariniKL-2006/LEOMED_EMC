@@ -1,6 +1,6 @@
 /*
  * =====================================================================
- *  emc_core.h  -  Leo Med NPWT controller, firmware 2.5-EMC
+ *  emc_core.h  -  Leo Med NPWT controller, firmware 3.0
  *  (2.5: pushAt() handles the 71.6 min wrap of the 32-bit us clock)
  * ---------------------------------------------------------------------
  *  Pure C++ building blocks used by the firmware. Nothing in this file
@@ -35,6 +35,9 @@
  *   17. SampleTiming (2.4) ......... sampler overruns, missed samples, repeated overruns
  *       DeadlineMonitor (2.4) ...... task period / missed deadlines
  *   18. LinkRecoveryPlan (2.4) ..... display link recovery steps and their limits
+ *   19. ringReadingStrict (3.0) .... full window + coverage check (each 20 ms part)
+ *       ringFastMv (3.0) ........... median of the newest blocks: fast over-vacuum path
+ *   3.0: a 1 ms block counts only with exactly 4 valid samples (pushAt)
  *   2.4 also: parameter validation (filter, jump, ramp), parser flush of
  *       incomplete frames, TouchGuard retry fix, per-entry event-log check
  * =====================================================================
@@ -110,12 +113,17 @@ struct PressureRing {
   void reset() { memset(this, 0, sizeof(*this)); }
 
   // 2.4: close the current block and store it (0 = invalid)
+  // 3.0: valid ONLY with exactly 4 samples, all 4 valid. A block with a lost,
+  // extra or invalid sample cannot cancel the 1 kHz modulation exactly, so it
+  // is not used at all (2.4/2.5 accepted 3 of 4).
+  uint32_t partialBlocks;       // 3.0: blocks dropped for not having exactly 4 valid samples
   void closeBlock() {
     uint16_t v = 0;
-    if (nIn > 0 && nValid >= PR_SAMPLES_PER_BLOCK - 1) {
+    if (nIn == PR_SAMPLES_PER_BLOCK && nValid == PR_SAMPLES_PER_BLOCK) {
       v = (uint16_t)((acc + nValid / 2) / nValid);
       if (v == 0) v = 1;
     }
+    else if (nIn > 0) partialBlocks++;
     storeBlock(v);
     acc = 0; nIn = 0; nValid = 0;
   }
@@ -191,6 +199,45 @@ inline bool ringReading(const PressureRing& r, int minValidPct, int trimPct, flo
   if (n * 100 < filled * minValidPct) return false;
   int trim = (n * trimPct) / 100;
   *outMv = trimmedMeanU16(tmp, n, trim);
+  return true;
+}
+
+// 3.0: the reading used by the firmware.
+//   - the window must be FULL (100 blocks = 100 ms) - after start-up or a
+//     sampler restart there is no reading until 100 ms of data exist;
+//   - >= minValidPct of all blocks valid (firmware: 75 %, was 60 %);
+//   - AND >= minSegPct valid in EACH 20 ms part (one 50 Hz period): missing
+//     blocks bunched in one part would spoil the 50/60 Hz cancellation even
+//     if the total looks fine.
+// false = no reading (the firmware pauses the pump: the safe side).
+inline bool ringReadingStrict(const PressureRing& r, int minValidPct, int trimPct, int minSegPct,
+                              float* outMv, int* validOut) {
+  if (validOut) *validOut = 0;
+  if (!filterParamsValid(minValidPct, trimPct) || minSegPct < 0 || minSegPct > 100) return false;
+  if (r.filled != PR_BLOCKS) return false;
+  int seg[5] = { 0, 0, 0, 0, 0 };
+  for (int k = 0; k < PR_BLOCKS; k++) {                // k = 0 is the oldest block
+    int i = (r.head + k) % PR_BLOCKS;
+    if (r.blk[i]) seg[k / 20]++;
+  }
+  for (int g = 0; g < 5; g++) if (seg[g] * 100 < 20 * minSegPct) { if (validOut) *validOut = seg[0]+seg[1]+seg[2]+seg[3]+seg[4]; return false; }
+  return ringReading(r, minValidPct, trimPct, outMv, validOut);
+}
+
+// 3.0: fast over-vacuum path. Median of the valid blocks among the newest
+// nBlocks (1 ms each). A single spike block cannot move a median; a real
+// pressure change shows within a few ms. false = fewer than minValid valid.
+inline bool ringFastMv(const PressureRing& r, int nBlocks, int minValid, float* outMv) {
+  if (nBlocks < 1 || nBlocks > 16 || minValid < 1 || r.filled < nBlocks) return false;
+  uint16_t v[16];
+  int n = 0;
+  for (int k = 1; k <= nBlocks; k++) {
+    uint16_t b = r.blk[(r.head + PR_BLOCKS - k) % PR_BLOCKS];
+    if (b) v[n++] = b;
+  }
+  if (n < minValid) return false;
+  sortU16(v, n);
+  *outMv = (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
   return true;
 }
 
@@ -421,6 +468,10 @@ enum EventType : uint8_t {
   EV_PWM_DEVIATION,     // pump PWM frequency (1) or duty (2) read back wrong
   EV_EMC_FAULT,         // a fault while an EMC test mode runs (arg = EMC_FAULT_* code in the .ino)
   EV_FLASH_SLOW,        // a diagnostic flash write delayed the control loop (arg = ms, max 255)
+  // 3.0 (appended)
+  EV_OVERVAC_FAST,      // fast safety path switched the vacuum pump off (arg = mmHg, max 255)
+  EV_BATT_LOW_STOP,     // battery low: therapy stopped, saved run state cleared (arg = battery %)
+  EV_TEST_PROFILE,      // test load profile started / stopped (arg = profile 0..2)
   EV_COUNT
 };
 
@@ -432,7 +483,8 @@ inline const char* eventName(uint8_t t) {
     "sampler-stall", "end-held-5s-stop", "page-restored", "task-restarted(soft)",
     "brownout", "sampler-restarted", "pump-pwm-reinit", "settings-check-failed", "resume-blocked",
     "battery-low", "battery-reading-invalid", "resource-low", "touch-rejected", "safe-state-forced",
-    "sampler-overruns", "deadline-missed", "pwm-deviation", "EMC-TEST-FAULT", "flash-write-slow"
+    "sampler-overruns", "deadline-missed", "pwm-deviation", "EMC-TEST-FAULT", "flash-write-slow",
+    "overvacuum-fast-stop", "battery-low-stop", "test-profile"
   };
   return t < EV_COUNT ? n[t] : "?";
 }
@@ -1171,21 +1223,21 @@ inline TestStats runSelfTests(PrintFn out) {
         const float PI2 = 6.28318530718f;
         float ph = rng.uni() * PI2;
         for (int k = 0; k < 1600; k++) {
-          if (mode == 1 && (rng.next() % 100) < 10) continue;            // 10 % of the samples never come
+          if (mode == 1 && (rng.next() % 100) < 3) continue;             // 3 % of the samples never come
           int jit = mode == 0 ? (int)(rng.next() % 121) - 60 : 0;         // +/- 60 us jitter
           uint32_t tUs = (uint32_t)(100000 + k * 250 + 125 + jit);
           float v = 1500.0f + 300.0f * sinf(PI2 * 1000.0f * tUs * 1e-6f + ph);
           r.pushAt((uint16_t)(v + 0.5f), tUs, 40, 3250);
         }
         float mv = 0; int nv = 0;
-        ringReading(r, 60, 10, &mv, &nv);
+        ringReadingStrict(r, 75, 10, 60, &mv, &nv);
         float e = fabsf(mv - 1500.0f);
         if (mode == 0 && e > wJit) wJit = e;
         if (mode == 1 && e > wMiss) wMiss = e;
       }
     }
-    snprintf(d, sizeof(d), "300 mV 1 kHz ripple: +/-60 us jitter %.1f mV, 10 %% missing %.1f mV", wJit, wMiss);
-    tReport(out, st, wJit < 8.0f && wMiss < 19.8f, "time-slotted 1 ms blocks (jitter / missing)", d);
+    snprintf(d, sizeof(d), "300 mV 1 kHz ripple: +/-60 us jitter %.1f mV, 3 %% missing %.1f mV (4/4 blocks only)", wJit, wMiss);
+    tReport(out, st, wJit < 8.0f && wMiss < 4.0f, "time-slotted 1 ms blocks (jitter / missing)", d);
   }
   // --- T3. 32-bit microsecond clock wrap (2.5) ---
   {
@@ -1346,6 +1398,57 @@ inline TestStats runSelfTests(PrintFn out) {
     }
     snprintf(d, sizeof(d), "pressure error %.2f mV, touches %d/%d, false button presses %d", e, c.touches, sent, falsePress);
     tReport(out, st, e < 19.8f && c.touches >= sent * 95 / 100 && falsePress < 25, "simultaneous disturbances", d);
+  }
+  // --- AB. Strict window: full window, coverage per 20 ms part (3.0) ---
+  {
+    PressureRing r; r.reset();
+    uint32_t t = 1000000;
+    float mv = 0; int nv = 0;
+    for (int k = 0; k < 200; k++) { r.pushAt(1500, t + 125, 40, 3250); t += 250; }   // only 50 ms
+    bool notFull = !ringReadingStrict(r, 75, 10, 60, &mv, &nv);
+    for (int k = 0; k < 400; k++) { r.pushAt(1500, t + 125, 40, 3250); t += 250; }
+    bool full = ringReadingStrict(r, 75, 10, 60, &mv, &nv) && fabsf(mv - 1500) < 1;
+    // 15 ms without samples in one 20 ms part (total still 85 % valid): refused
+    PressureRing q; q.reset(); t = 2000000;
+    for (int k = 0; k < 400; k++) {
+      uint32_t ms = (t / 1000) % 100;
+      if (!(ms >= 30 && ms < 45)) q.pushAt(1500, t + 125, 40, 3250);
+      t += 250;
+    }
+    bool bunched = !ringReadingStrict(q, 75, 10, 60, &mv, &nv) && ringReading(q, 60, 10, &mv, &nv);
+    // 15 % missing samples spread at random: too little coverage -> refused (safe side)
+    PressureRing w; w.reset(); t = 3000000;
+    Lcg rng(4);
+    for (int k = 0; k < 800; k++) { if (rng.next() % 100 >= 15) w.pushAt(1500, t + 125, 40, 3250); t += 250; }
+    bool sparse = !ringReadingStrict(w, 75, 10, 60, &mv, &nv);
+    snprintf(d, sizeof(d), "50 ms after start %s, full %s, 15 ms gap in one part %s, 15 %% lost %s",
+             notFull ? "no reading" : "READING", full ? "ok" : "BAD", bunched ? "refused" : "USED", sparse ? "refused" : "USED");
+    tReport(out, st, notFull && full && bunched && sparse, "strict window (full, 75 %, each 20 ms part)", d);
+  }
+  // --- AC. Fast over-vacuum path (3.0) ---
+  {
+    const float MV = 7.92f, ATM = 3000.0f;
+    PressureRing r; r.reset();
+    uint32_t t = 5000000;
+    for (int k = 0; k < 400; k++) { r.pushAt((uint16_t)(ATM - 200 * MV), t + 125, 40, 3250); t += 250; }   // 200 mmHg
+    // one wrong block (in range!) of 350 mmHg: the median must not trip
+    float mv = 0;
+    for (int s4 = 0; s4 < 4; s4++) { r.pushAt((uint16_t)(ATM - 350 * MV), t + 125, 40, 3250); t += 250; }
+    ringFastMv(r, 8, 4, &mv);
+    bool spikeOk = (ATM - mv) / MV < 300.0f;
+    for (int k = 0; k < 40; k++) { r.pushAt((uint16_t)(ATM - 200 * MV), t + 125, 40, 3250); t += 250; }
+    // real step to 320 mmHg: time until the median shows > 300 mmHg
+    int ms = -1;
+    for (int k = 0; k < 400 && ms < 0; k++) {
+      r.pushAt((uint16_t)(ATM - 320 * MV), t + 125, 40, 3250); t += 250;
+      if (k % 4 == 3 && ringFastMv(r, 8, 4, &mv) && (ATM - mv) / MV > 300.0f) ms = k / 4 + 1;
+    }
+    PressureRing z; z.reset(); t = 6000000;
+    for (int k = 0; k < 100; k++) { z.pushAt(3300, t + 125, 40, 3250); t += 250; }      // sensor at the rail
+    bool lostOk = !ringFastMv(z, 8, 4, &mv);
+    snprintf(d, sizeof(d), "1 wrong block ignored %s, real over-vacuum seen after %d ms, rail -> no reading %s",
+             spikeOk ? "yes" : "NO", ms, lostOk ? "yes" : "NO");
+    tReport(out, st, spikeOk && ms > 0 && ms <= 6 && lostOk, "fast over-vacuum path (median of 8 ms)", d);
   }
   return st;
 }
