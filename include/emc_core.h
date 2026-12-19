@@ -1,6 +1,6 @@
 /*
  * =====================================================================
- *  emc_core.h  -  Leo Med NPWT controller, firmware 3.0
+ *  emc_core.h  -  Leo Med NPWT controller, firmware 3.1 (logic unchanged since 3.0)
  *  (2.5: pushAt() handles the 71.6 min wrap of the 32-bit us clock)
  * ---------------------------------------------------------------------
  *  Pure C++ building blocks used by the firmware. Nothing in this file

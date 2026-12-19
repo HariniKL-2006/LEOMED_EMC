@@ -12,11 +12,22 @@
  *             4 kHz windowed pressure sampling, plausibility checks,
  *             EMC test modes, event log, self-test;
  *             NO new HMI pages; 2.3: the firmware draws no text on the display)
- * 
- *  ===== FIRMWARE 3.0 (final) =====
+ *
+ *  ===== FIRMWARE 3.1 (bug fixes; changes are marked "3.1") =====
+ *    1. SET while the battery is low: the start was refused but the therapy
+ *       stayed saved as running, so a later restart could start the pump by
+ *       itself. A refused start now saves "stopped".
+ *    2. Load profiles: the log is now saved to flash while the test loads run
+ *       (in "load 1" the fluid pump never stops, so it was never saved).
+ *    3. A flash write that delays a task no longer triggers the next early save.
+ *    4. Load profile + sensor fault / over-vacuum: buzzer no longer stays on.
+ *    5. A fast over-vacuum stop now also triggers the early log save; the
+ *       saved log shows the right firmware number.
+ *
+ *  ===== FIRMWARE 3.0 =====
  *  Two sketches from ONE source, they differ only in BUILD_PROFILE (section 0):
- *    LeoMed_NPWT_FW3_0_BENCH : serial debug text + all test commands
- *    LeoMed_NPWT_FW3_0_EMC   : sends NOTHING on the debug UART. Type "dump" +
+ *    LeoMed_NPWT_FW3_1_BENCH : serial debug text + all test commands
+ *    LeoMed_NPWT_FW3_1_EMC   : sends NOTHING on the debug UART. Type "dump" +
  *                              Enter (115200 Bd) and it prints everything it
  *                              has stored, once. "load 0|1|2" starts / stops a
  *                              test load profile without printing anything.
@@ -77,7 +88,7 @@
  *       saved to flash within ~2 s.
  *    f. Diagnostic flash writes are timed right after a control step and
  *       measured; test modes cannot exist in RELEASE (#error + static_assert).
- * 
+ *
  *  New in 2.3 (against 2.2-EMC, which stays in ../LeoMed_NPWT_FW2_2_EMC/):
  *    1. END: held 5 s continuously. NOTHING is drawn on the display (no popup,
  *       no box, no countdown, no bar). The finger must stay ON the button
@@ -112,7 +123,7 @@
  *  Full explanation + test plan:                   EMC_Firmware_2.3_Report.pdf
  *
  *  Files of this sketch
- *    LeoMed_NPWT_FW3_0_<BENCH|EMC>.ino  this file: hardware, tasks, therapy, display link
+ *    LeoMed_NPWT_FW3_1_<BENCH|EMC>.ino  this file: hardware, tasks, therapy, display link
  *    emc_core.h                 pure logic (filters, parser, event log, END hold,
  *                               page memory, self-tests). The same file is
  *                               tested on a PC: ../host_tests/host_tests_fw25.cpp
@@ -158,7 +169,7 @@
 #define BUILD_PROFILE  BUILD_BENCH   // THIS FOLDER = the BENCH sketch
 #endif
 
-#define FW_VERSION             "3.0"
+#define FW_VERSION             "3.1"
 #if BUILD_PROFILE == BUILD_EMC
 #define EMC_TEST_COMMANDS      0   // no command set (only "dump" and "load")
 #define EMC_INJECT             0   // no fault injection
@@ -277,7 +288,7 @@ const float BATT_CAL_GAIN   = 1.0f;
 #define COL_AMBER              64512
 // END must be HELD this long to stop a therapy (see uiEndTherapy).
 // 2.3: NO popup, NO message box, NO countdown and NO bar on the display.
-#define END_HOLD_MS            3000  // hold time
+#define END_HOLD_MS            5000  // hold time
 #define END_POLL_MS            200   // finger position read every 200 ms (system variables tch0 / tch1)
 #define END_MAX_MOVE_PX        80    // finger may move this much (x or y) while holding
 #define END_MARGIN_PX          20    // 2.3: finger must stay on the END button +/- this margin
@@ -1781,6 +1792,7 @@ void controlStep(float dt) {
   // reading (a spike can only stop the pump early, never keep it running)
   // 3.0: + the fast safety path (overVacTrip), checked every 10 ms on its own
   if (sensorFault || overVacTrip || vac > OVER_VAC || (!sampleBad && instVac > OVER_VAC)) {
+    loadBuzz = false;                          // 3.1: do not leave the test buzzer on
     motorOff(); resetPid(); pressureOk = false; return;
   }
   if (sampleBad) {                             // single bad reading: pause pump, keep PID state
@@ -2169,6 +2181,17 @@ void onCountdownExpired() {
   }
 }
 
+// 3.1: the SET handlers save the mode to EEPROM BEFORE the start command gets
+// here. If the start is refused, that saved mode must go back to "stopped";
+// otherwise the next restart would resume a therapy that never ran.
+static void refuseStartBattLow() {
+  LOGLN("[BATT] start refused: battery low");
+  if (therapyMode != MODE_STOPPED) return;       // a running therapy keeps its saved mode
+  eepromLock();
+  if (performEepromUpdate(EEPROM_ADDR_MASTER_MODE, MODE_STOPPED)) eepromCommit();
+  eepromUnlock();
+}
+
 void handleCtrlCmd(const CtrlCmd& c) {
   switch (c.type) {
     case CMD_STOP:
@@ -2178,18 +2201,18 @@ void handleCtrlCmd(const CtrlCmd& c) {
       ctrlStopAll();
       break;
     case CMD_START_PRESVAA:
-      if (battLowWarn) { LOGLN("[BATT] start refused: battery low"); break; }   // 3.0
+      if (battLowWarn) { refuseStartBattLow(); break; }   // 3.1
       ctrlStartPresvaa((int)c.a[0]);
       break;
     case CMD_START_PRESVAAI:
-      if (battLowWarn) { LOGLN("[BATT] start refused: battery low"); break; }   // 3.0
+      if (battLowWarn) { refuseStartBattLow(); break; }   // 3.1
       presvaai_set_pressure = c.a[0];
       presvaai_run_hours = c.a[1];  presvaai_run_minutes = c.a[2];
       presvaai_rest_hours = c.a[3]; presvaai_rest_minutes = c.a[4];
       ctrlStartPresvaai();
       break;
     case CMD_START_FRESVAA:
-      if (battLowWarn) { LOGLN("[BATT] start refused: battery low"); break; }   // 3.0
+      if (battLowWarn) { refuseStartBattLow(); break; }   // 3.1
       presvaa_val = c.a[0]; ho = c.a[1]; mi = c.a[2]; h1 = c.a[3]; m1 = c.a[4]; fv = c.a[5];
       ctrlStartFresvaa();
       break;
@@ -4039,7 +4062,11 @@ static PersistBlob persistBuf;                    // static: ~720 bytes, not on 
 // 2.4: true = a flash write now cannot disturb the outputs: both pumps are
 // off (therapy holding / stopped / pump pause). A flash write stalls both CPU
 // cores for a few ms; with the pumps off there is nothing to regulate.
-static bool flashQuietWindow() { return effort <= 0.0f && !fluidOutput && pumpDutyNow == MOTOR_PWM_OFF; }
+// 3.1: also allowed while a test load profile runs: there is no PID then, and
+// the PWM and the pins hold their state during the write.
+static bool flashQuietWindow() { return testProfile != 0 || (effort <= 0.0f && !fluidOutput && pumpDutyNow == MOTOR_PWM_OFF); }
+
+volatile bool faultWatchReprime = false;         // 3.1: set after a flash write, see faultWatch()
 
 bool persistSave() {
   uint32_t w0 = millis();
@@ -4048,7 +4075,7 @@ bool persistSave() {
   uint32_t miss0 = diag.ctrlDeadlineMisses;
   uint32_t t0 = millis();
   persistBuf.magic = PERSIST_MAGIC;
-  persistBuf.version = 25;                        // 2.5: was wrongly 23
+  persistBuf.version = 31;                        // 3.1: shown as "fw 31" in the saved log
   persistBuf.bootCount = rtcDiag.bootCount;
   persistBuf.upMs = millis();
   diagSnapshot(&persistBuf.d);                     // 2.4: consistent copy
@@ -4077,6 +4104,7 @@ bool persistSave() {
   uint32_t missed = diag.ctrlDeadlineMisses - miss0;
   diag.flashCtrlMisses += missed;
   if (missed || ms > FLASH_SLOW_MS) evAdd(emc::EV_FLASH_SLOW, (uint8_t)(ms > 255 ? 255 : ms));
+  faultWatchReprime = true;                       // 3.1: delays caused by this write are not a new fault
   return true;
 }
 
@@ -4109,13 +4137,15 @@ void persistDumpPrevious() {
 // early flash save (within ~2 s, in a pumps-off window). The faults are
 // already in the event log; this only makes sure the log reaches flash.
 static void faultWatch() {
-  static uint32_t last = 0, c[8];
+  static uint32_t last = 0, c[9];
   static bool primed = false;
   uint32_t now = millis();
   if (now - last < 100) return;
   last = now;
-  uint32_t v[8] = { diag.sensorFaults, diag.nexLinkLosses, diag.plausRiseAlarms, diag.sampBursts,
-                    diag.ctrlDeadlineMisses, diag.pwmReinits, diag.taskRecoveries, diag.alarmEvents };
+  uint32_t v[9] = { diag.sensorFaults, diag.nexLinkLosses, diag.plausRiseAlarms, diag.sampBursts,
+                    diag.ctrlDeadlineMisses, diag.pwmReinits, diag.taskRecoveries, diag.alarmEvents,
+                    diag.fastSafetyTrips };      // 3.1
+  if (faultWatchReprime) { faultWatchReprime = false; primed = false; }   // 3.1
   if (!primed) { memcpy(c, v, sizeof(c)); primed = true; return; }
   if (memcmp(c, v, sizeof(c)) != 0) { memcpy(c, v, sizeof(c)); persistUrgent = true; DIAG_INC(faultSaves); }
 }
