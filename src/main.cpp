@@ -288,7 +288,7 @@ const float BATT_CAL_GAIN   = 1.0f;
 #define COL_AMBER              64512
 // END must be HELD this long to stop a therapy (see uiEndTherapy).
 // 2.3: NO popup, NO message box, NO countdown and NO bar on the display.
-#define END_HOLD_MS            5000  // hold time
+#define END_HOLD_MS            3000  // hold time
 #define END_POLL_MS            200   // finger position read every 200 ms (system variables tch0 / tch1)
 #define END_MAX_MOVE_PX        80    // finger may move this much (x or y) while holding
 #define END_MARGIN_PX          20    // 2.3: finger must stay on the END button +/- this margin
